@@ -258,9 +258,43 @@ export async function callExternalApi(
       userConfirmedUncertainRetry: req.idempotencyContext.userConfirmedUncertainRetry,
     });
 
+    if (slot.action === "blocked_ledger_unavailable") {
+      return {
+        ok: false,
+        status: 503,
+        statusText: "LEDGER_UNAVAILABLE",
+        url: req.url,
+        contentType: "",
+        data: null,
+        truncated: false,
+        durationMs: Date.now() - start,
+        error: slot.error || "幂等账本不可用，已按 fail-closed 拦截外部写操作。",
+        sideEffect: "write",
+        ...(slot.idempotencyKey ? { idempotencyKey: slot.idempotencyKey } : {}),
+        requiresUserConfirmation: true,
+      };
+    }
+
     activeIdempotencyKey = slot.idempotencyKey;
 
-    if (slot.action === "return_cached" && slot.record.cachedResult) {
+    if (slot.action === "return_cached") {
+      if (!slot.record?.cachedResult) {
+        return {
+          ok: false,
+          status: 409,
+          statusText: "LEDGER_CACHE_MISSING",
+          url: req.url,
+          contentType: "",
+          data: null,
+          truncated: false,
+          durationMs: Date.now() - start,
+          error: "该幂等键已记录为 succeeded 但缓存结果缺失，已按 fail-closed 阻止重复执行。",
+          sideEffect: "write",
+          idempotencyKey: slot.idempotencyKey,
+          ledgerStatus: "uncertain_side_effect",
+          requiresUserConfirmation: true,
+        };
+      }
       return {
         ...slot.record.cachedResult,
         sideEffect: "write",
@@ -435,15 +469,25 @@ export async function callExternalApi(
     };
 
     if (activeIdempotencyKey) {
-      if (ledgerStatus === "succeeded") {
-        ledger.markSucceeded(activeIdempotencyKey, result);
-      } else if (ledgerStatus === "uncertain_side_effect") {
-        ledger.markUncertain(
-          activeIdempotencyKey,
-          `远端返回 HTTP ${response.status}，无法确认写操作是否已落地，已标记为 uncertain_side_effect。`
-        );
-      } else {
-        ledger.markFailed(activeIdempotencyKey, `远端拒绝写请求（HTTP ${response.status}）。`);
+      try {
+        if (ledgerStatus === "succeeded") {
+          ledger.markSucceeded(activeIdempotencyKey, result);
+        } else if (ledgerStatus === "uncertain_side_effect") {
+          ledger.markUncertain(
+            activeIdempotencyKey,
+            `远端返回 HTTP ${response.status}，无法确认写操作是否已落地，已标记为 uncertain_side_effect。`
+          );
+        } else {
+          ledger.markFailed(activeIdempotencyKey, `远端拒绝写请求（HTTP ${response.status}）。`);
+        }
+      } catch (persistErr: any) {
+        return {
+          ...result,
+          ok: false,
+          ledgerStatus: "uncertain_side_effect",
+          requiresUserConfirmation: true,
+          error: `远端已响应 HTTP ${response.status}，但幂等账本落盘失败（${persistErr?.message || String(persistErr)}），已标记 uncertain_side_effect 防止自动重试。`,
+        };
       }
     }
 
@@ -468,16 +512,25 @@ export async function callExternalApi(
       const preSendConfirmedFailure = !attemptSentToNetwork || isConfirmedPreSendFailure(err);
       if (preSendConfirmedFailure) {
         ledgerStatus = "failed";
-        ledger.markFailed(activeIdempotencyKey, errMsg);
+        try {
+          ledger.markFailed(activeIdempotencyKey, errMsg);
+        } catch {
+          ledgerStatus = "uncertain_side_effect";
+          requiresUserConfirmation = true;
+        }
       } else {
         ledgerStatus = "uncertain_side_effect";
         requiresUserConfirmation = true;
-        ledger.markUncertain(
-          activeIdempotencyKey,
-          isAbort
-            ? "写请求在发送阶段被中断或超时，远端可能已收到该操作（uncertain_side_effect）。"
-            : `写请求遇到传输异常 (${errMsg})，无法确认远端是否已执行。`
-        );
+        try {
+          ledger.markUncertain(
+            activeIdempotencyKey,
+            isAbort
+              ? "写请求在发送阶段被中断或超时，远端可能已收到该操作（uncertain_side_effect）。"
+              : `写请求遇到传输异常 (${errMsg})，无法确认远端是否已执行。`
+          );
+        } catch {
+          // Already marked uncertain_side_effect with requiresUserConfirmation=true
+        }
       }
     }
 

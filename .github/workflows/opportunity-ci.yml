@@ -39,6 +39,9 @@ jobs:
       - name: Run Opportunity Engine tests
         run: npm run test:opportunity
 
+      - name: Run Stage 1 P0-2 & Execution Ledger security tests
+        run: npm run test:p0-2-ledger
+
       - name: Run P0-1 sandbox escape & permission tests
         run: npm run test:sandbox
 

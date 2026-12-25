@@ -46,6 +46,8 @@ export interface DiscoveredCandidate {
   rawInput: OpportunityInput;
   locationHint?: string;
   publishedAt?: string;
+  revenueKnown?: boolean;
+  estimatedHoursKnown?: boolean;
 }
 
 export interface DiscoveryFeedReport {
@@ -112,6 +114,8 @@ export const BUILTIN_PUBLIC_OPPORTUNITY_FEEDS: OpportunitySourceFeed[] = [
 ];
 
 const CLOSED_OR_EXPIRED_RE = /\b(expired|closed|position filled|no longer accepting|archived)\b|(已结束|已截止|已招满|已下线|已失效)/i;
+const LOGIN_OR_CHALLENGE_RE = /\b(sign in to continue|log in to view|please log in|enable javascript|cf-browser-verification|attention required!?\s*\|\s*cloudflare|just a moment\.\.\.|verify you are human|captcha|access denied)\b|(请先登录|登录后查看|验证您是真人|安全验证)/i;
+const SOFT_404_RE = /\b(404 not found|page not found|job not found|listing not found|this page (?:doesn't|does not) exist)\b|(页面不存在|该职位不存在|找不到该页面)/i;
 const MY_OR_GLOBAL_ELIGIBLE_RE = /\b(malaysia|kuala lumpur|apac|asia|worldwide|anywhere|global|remote anywhere|100% remote)\b|(马来西亚|全球远程|不限地区)/i;
 const OTHER_REGION_ONLY_RE = /\b(us only|usa only|united states only|u\.s\. residents only|uk only|eu only|canada only|must reside in the us|work authorization in the us)\b|(仅限美国|仅限欧盟|仅限英国)/i;
 
@@ -169,18 +173,37 @@ function extractMalaysiaEligibility(text: string): OpportunityCredibilityReport[
   return "unknown";
 }
 
-function inferEstimatedRevenue(text: string, fallback = 300): { amount: number; currency: string } {
-  const rmMatch = text.match(/\bRM\s?([0-9][0-9,]{1,6})\b/i);
+function inferEstimatedRevenue(text: string): {
+  amount: number;
+  currency: string | null;
+  known: boolean;
+} {
+  const rmMatch = text.match(/\b(?:RM|MYR)\s?([0-9][0-9,]{0,7}(?:\.[0-9]{1,2})?)\b/i);
   if (rmMatch) {
     const parsed = Number(rmMatch[1].replace(/,/g, ""));
-    if (Number.isFinite(parsed) && parsed > 0) return { amount: parsed, currency: "RM" };
+    if (Number.isFinite(parsed) && parsed > 0) return { amount: parsed, currency: "RM", known: true };
   }
-  const usdMatch = text.match(/\$\s?([0-9][0-9,]{1,6})\b/);
+  const usdMatch = text.match(/(?:USD\s?|\$)\s?([0-9][0-9,]{0,7}(?:\.[0-9]{1,2})?)\b/i);
   if (usdMatch) {
     const parsed = Number(usdMatch[1].replace(/,/g, ""));
-    if (Number.isFinite(parsed) && parsed > 0) return { amount: parsed, currency: "USD" };
+    if (Number.isFinite(parsed) && parsed > 0) return { amount: parsed, currency: "USD", known: true };
   }
-  return { amount: fallback, currency: "USD" };
+  // P0-2 fix: never fabricate default revenue (e.g. 300 USD) when no compensation figure is disclosed.
+  return { amount: 0, currency: null, known: false };
+}
+
+function parseExplicitHours(value: unknown): { hours: number; known: boolean } {
+  if (value === undefined || value === null || value === "") return { hours: 0, known: false };
+  const parsed = Number(value);
+  if (Number.isFinite(parsed) && parsed > 0) return { hours: parsed, known: true };
+  return { hours: 0, known: false };
+}
+
+function normalizeFeedCurrency(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const upper = value.trim().toUpperCase();
+  if (upper === "MYR") return "RM";
+  return /^[A-Z]{2,6}$/.test(upper) ? upper : null;
 }
 
 /**
@@ -240,14 +263,42 @@ export async function discoverOpportunityCandidates(options?: {
       continue;
     }
 
+    if (res.truncated) {
+      feedReports.push({
+        feedId: feed.id,
+        feedName: feed.name,
+        url: feed.url,
+        status: "blocked_or_failed",
+        candidateCount: 0,
+        error: "RESPONSE_TRUNCATED: 数据源响应超出安全字节限制并被截断，已拒绝不完整解析。",
+      });
+      continue;
+    }
+
     let addedForFeed = 0;
 
     if (feed.kind === "json_jobs") {
+      const hasValidJsonShape =
+        Array.isArray(res.data) ||
+        (res.data !== null &&
+          typeof res.data === "object" &&
+          !Array.isArray(res.data) &&
+          Array.isArray((res.data as { jobs?: unknown[] }).jobs));
+      if (!hasValidJsonShape) {
+        feedReports.push({
+          feedId: feed.id,
+          feedName: feed.name,
+          url: feed.url,
+          status: "blocked_or_failed",
+          candidateCount: 0,
+          error: "INVALID_JSON_FEED: 数据源返回内容不是有效的职位列表 JSON 结构。",
+        });
+        continue;
+      }
+
       const rawRows = Array.isArray(res.data)
         ? res.data
-        : res.data && typeof res.data === "object" && Array.isArray((res.data as { jobs?: unknown[] }).jobs)
-          ? (res.data as { jobs: unknown[] }).jobs
-          : [];
+        : (res.data as { jobs: unknown[] }).jobs;
       for (const row of rawRows) {
         if (addedForFeed >= maxPerFeed) break;
         if (!row || typeof row !== "object" || Array.isArray(row)) continue;
@@ -262,10 +313,20 @@ export async function discoverOpportunityCandidates(options?: {
           continue;
         }
         const rawCost = Number(r.upfront_cost ?? r.estimatedCost ?? 0);
+        const explicitSalary = Number(r.salary_min);
+        const rowCurrency = normalizeFeedCurrency(r.salary_currency ?? r.currency);
+        const feedCurrency = normalizeFeedCurrency(feed.defaultCurrency);
         const revGuess =
-          Number.isFinite(Number(r.salary_min)) && Number(r.salary_min) > 0
-            ? { amount: Number(r.salary_min), currency: feed.defaultCurrency || "USD" }
-            : inferEstimatedRevenue(`${title} ${desc}`, 300);
+          Number.isFinite(explicitSalary) && explicitSalary > 0
+            ? {
+                amount: explicitSalary,
+                currency: rowCurrency || inferEstimatedRevenue(`${title} ${desc}`).currency || feedCurrency || "USD",
+                known: true,
+              }
+            : inferEstimatedRevenue(`${title} ${desc}`);
+        // Preserve explicitly parsed currency (e.g. RM) instead of letting feed.defaultCurrency overwrite it.
+        const resolvedCurrency = revGuess.currency || rowCurrency || feedCurrency || "RM";
+        const hoursParsed = parseExplicitHours(r.estimated_hours ?? r.estimatedHours);
 
         candidates.push({
           candidateId: `cand_${crypto.createHash("sha256").update(`${feed.id}|${sourceUrl}|${title}`).digest("hex").slice(0, 12)}`,
@@ -274,19 +335,21 @@ export async function discoverOpportunityCandidates(options?: {
           fetchedAt,
           locationHint: locationHint || undefined,
           publishedAt: typeof r.date === "string" ? r.date : undefined,
+          revenueKnown: revGuess.known,
+          estimatedHoursKnown: hoursParsed.known,
           rawInput: {
             title,
             description: desc || `${title}（来源：${feed.name}）`,
             category: feed.defaultCategory,
             sourceName: feed.name,
             sourceUrl,
-            currency: feed.defaultCurrency || revGuess.currency,
+            currency: resolvedCurrency,
             estimatedRevenue: revGuess.amount,
             estimatedCost: Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : 0,
-            estimatedHours: 8,
+            estimatedHours: hoursParsed.hours,
             evidence: [
               {
-                summary: `发现于公开数据源 ${feed.name}（抓取时间 ${fetchedAt}）`,
+                summary: `发现于公开数据源 ${feed.name}（抓取时间 ${fetchedAt}）${revGuess.known ? "" : "；未披露薪资"}`,
                 sourceUrl,
               },
             ],
@@ -295,34 +358,49 @@ export async function discoverOpportunityCandidates(options?: {
         addedForFeed += 1;
       }
     } else {
-      const xmlText = typeof res.data === "string" ? res.data : JSON.stringify(res.data ?? "");
+      const xmlText = typeof res.data === "string" ? res.data : "";
+      if (!xmlText || !/<(rss|feed|item|entry)\b/i.test(xmlText)) {
+        feedReports.push({
+          feedId: feed.id,
+          feedName: feed.name,
+          url: feed.url,
+          status: "blocked_or_failed",
+          candidateCount: 0,
+          error: "INVALID_RSS_FEED: 数据源返回内容不是有效的 RSS/Atom XML 文档。",
+        });
+        continue;
+      }
       const parsed = parseRssOrAtomItems(xmlText);
+      const feedCurrency = normalizeFeedCurrency(feed.defaultCurrency);
       for (const item of parsed) {
         if (addedForFeed >= maxPerFeed) break;
         const combined = `${item.title} ${item.description}`.toLowerCase();
         if (queryTerms.length > 0 && !queryTerms.some((term) => combined.includes(term))) {
           continue;
         }
-        const revGuess = inferEstimatedRevenue(`${item.title} ${item.description}`, 300);
+        const revGuess = inferEstimatedRevenue(`${item.title} ${item.description}`);
+        const resolvedCurrency = revGuess.currency || feedCurrency || "RM";
         candidates.push({
           candidateId: `cand_${crypto.createHash("sha256").update(`${feed.id}|${item.link}|${item.title}`).digest("hex").slice(0, 12)}`,
           feedId: feed.id,
           feedName: feed.name,
           fetchedAt,
           publishedAt: item.pubDate || undefined,
+          revenueKnown: revGuess.known,
+          estimatedHoursKnown: false,
           rawInput: {
             title: item.title,
             description: item.description || `${item.title}（来源：${feed.name}）`,
             category: feed.defaultCategory,
             sourceName: feed.name,
             sourceUrl: item.link,
-            currency: revGuess.currency,
+            currency: resolvedCurrency,
             estimatedRevenue: revGuess.amount,
             estimatedCost: 0,
-            estimatedHours: 8,
+            estimatedHours: 0,
             evidence: [
               {
-                summary: `发现于公开 RSS 源 ${feed.name}（抓取时间 ${fetchedAt}）`,
+                summary: `发现于公开 RSS 源 ${feed.name}（抓取时间 ${fetchedAt}）${revGuess.known ? "" : "；未披露薪资"}`,
                 sourceUrl: item.link,
               },
             ],
@@ -398,23 +476,39 @@ export async function verifyOpportunitySource(params: {
 
   const reachable = probe.ok && probe.status >= 200 && probe.status < 400;
   const expired = CLOSED_OR_EXPIRED_RE.test(combinedText);
-  const validityStatus: OpportunityCredibilityReport["validityStatus"] = !reachable
+  const isSoft404 = SOFT_404_RE.test(pageText);
+  const isLoginOrChallenge = LOGIN_OR_CHALLENGE_RE.test(pageText);
+  const validityStatus: OpportunityCredibilityReport["validityStatus"] = !reachable || isSoft404
     ? "unreachable"
     : expired
       ? "likely_expired"
-      : "active_listing";
+      : isLoginOrChallenge
+        ? "unverified"
+        : pageText.trim().length === 0
+          ? "unverified"
+          : "active_listing";
+
+  const effectiveReachable = reachable && !isSoft404;
 
   return {
     sourceUrl: normalized.normalizedUrl,
     sourceUrlValid: true,
-    sourceReachable: reachable,
+    sourceReachable: effectiveReachable,
     httpStatus: probe.status,
     validityStatus,
     malaysiaEligibility: extractMalaysiaEligibility(combinedText),
     checkedAt,
-    evidenceSummary: reachable
-      ? `实测 HTTP ${probe.status} 可访问（${validityStatus === "likely_expired" ? "检测到已过期/关闭提示" : "页面处于有效招募状态"}）`
-      : `来源链接实测不可达（${probe.error || `HTTP ${probe.status}`}）`,
+    evidenceSummary: !effectiveReachable
+      ? isSoft404
+        ? `来源页面返回软 404 / 不存在提示（HTTP ${probe.status}）`
+        : `来源链接实测不可达（${probe.error || `HTTP ${probe.status}`}）`
+      : validityStatus === "likely_expired"
+        ? `实测 HTTP ${probe.status}，检测到已过期/关闭提示`
+        : validityStatus === "unverified"
+          ? isLoginOrChallenge
+            ? `实测 HTTP ${probe.status}，但检测到登录墙/反爬验证页，无法核实岗位真实内容（标记为 unverified）`
+            : `实测 HTTP ${probe.status}，但响应正文为空，无法核实岗位真实内容（标记为 unverified）`
+          : `实测 HTTP ${probe.status} 可访问（页面处于有效招募状态）`,
   };
 }
 
@@ -547,8 +641,8 @@ export async function scanAndEvaluateOpportunities(options?: {
   const ordered = [...ranked, ...rejected];
 
   const items: VerifiedOpportunityPipelineItem[] = ordered.map((record) => {
-    const matched =
-      discoveryByFingerprint.get(record.dedupeFingerprint) ?? discovered[0];
+    // P0-2 fix: never fall back to discovered[0] when a fingerprint lookup misses.
+    const matched = discoveryByFingerprint.get(record.dedupeFingerprint);
     const cred =
       credibilityByFingerprint.get(record.dedupeFingerprint) ??
       (matched && credibilityByCandidate.get(matched.candidateId)) ?? {
@@ -559,12 +653,12 @@ export async function scanAndEvaluateOpportunities(options?: {
         validityStatus: "unverified" as const,
         malaysiaEligibility: "unknown" as const,
         checkedAt: scannedAt,
-        evidenceSummary: "无抓取记录",
+        evidenceSummary: matched ? "无抓取记录" : "未匹配到对应抓取记录（已禁止回退到其他候选来源）。",
       };
     return {
       opportunity: record,
       discovery: {
-        feedId: matched?.feedId || "manual",
+        feedId: matched?.feedId || "unmatched",
         feedName: matched?.feedName || record.sourceName,
         fetchedAt: matched?.fetchedAt || scannedAt,
         locationHint: matched?.locationHint,
