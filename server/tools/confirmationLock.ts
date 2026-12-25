@@ -8,6 +8,25 @@ export type RiskyActionType =
   | "external_api_write"
   | "desktop_gui_action";
 
+const HIGH_RISK_COMMITMENT_RE =
+  /(\/pay(?:ment|out)?\b|\/checkout\b|\/charge\b|\/purchase\b|\/billing\b|\/subscribe\b|\/transfer\b|\/deposit\b|\/withdraw\b|\/contract\b|\/sign(?:ature|ing)?\b|\/legal\b|付款|支付|扣款|转账|充值|押金|保证金|下单|购买|签约|合同|法律承诺|信用卡|银行卡|credit[_\s-]?card|card[_\s-]?number|bank[_\s-]?account|iban|swift)/i;
+
+export function detectHighRiskCommitment(params: {
+  url?: string;
+  toolName?: string;
+  description?: string;
+  body?: unknown;
+}): string | null {
+  const haystack = [
+    params.url ?? "",
+    params.toolName ?? "",
+    params.description ?? "",
+    params.body !== undefined ? JSON.stringify(params.body).slice(0, 1500) : "",
+  ].join(" ");
+  const match = haystack.match(HIGH_RISK_COMMITMENT_RE);
+  return match ? `检测到敏感操作特征「${match[0].slice(0, 32)}」` : null;
+}
+
 export interface PendingConfirmation {
   id: string;
   sessionId: string;

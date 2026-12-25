@@ -6,8 +6,10 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Sun,
+  UserCheck,
+  UserRound,
 } from "lucide-react";
-import type { ModelId, WorkspaceView } from "../types/universal";
+import type { AuthenticatedUser, ModelId, WorkspaceView } from "../types/universal";
 
 interface TopBarProps {
   activeView: WorkspaceView;
@@ -22,6 +24,8 @@ interface TopBarProps {
   onOpenMobileMenu: () => void;
   onExportMarkdown?: () => void;
   geminiConfigured: boolean | null;
+  currentUser: AuthenticatedUser | null;
+  onOpenAuthModal: () => void;
 }
 
 const VIEW_TITLES: Record<WorkspaceView, string> = {
@@ -47,6 +51,8 @@ export function TopBar({
   onOpenMobileMenu,
   onExportMarkdown,
   geminiConfigured,
+  currentUser,
+  onOpenAuthModal,
 }: TopBarProps) {
   const displayTitle =
     activeView === "chat" && sessionTitle ? sessionTitle : VIEW_TITLES[activeView];
@@ -118,6 +124,23 @@ export function TopBar({
             <span className="hidden sm:inline">导出 .md</span>
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={onOpenAuthModal}
+          className={`h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-[12px] font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            currentUser
+              ? "border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300"
+              : "border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800"
+          }`}
+          aria-label={currentUser ? `已登录账户 ${currentUser.username}` : "账户登录或注册"}
+          title={currentUser ? `已认证账户 @${currentUser.username}（点击管理/退出）` : "当前为匿名浏览器会话，点击登录或注册账户"}
+        >
+          {currentUser ? <UserCheck className="w-3.5 h-3.5" /> : <UserRound className="w-3.5 h-3.5" />}
+          <span className="hidden sm:inline">
+            {currentUser ? `@${currentUser.username}` : "匿名会话 · 登录"}
+          </span>
+        </button>
 
         <button
           type="button"

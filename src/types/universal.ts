@@ -188,9 +188,21 @@ export interface ExternalApiResult {
   requiresUserConfirmation?: boolean;
 }
 
+export interface AuthenticatedUser {
+  id: string;
+  username: string;
+  role: "user";
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface PlatformHealth {
   ok: boolean;
   platform: string;
+  authModel?: "anonymous_hmac_session" | "authenticated_account";
+  authLevel?: "anonymous_session" | "authenticated_user" | "admin_token";
+  isAuthenticatedUser?: boolean;
+  user?: AuthenticatedUser | null;
   geminiConfigured: boolean;
   defaultModel: FreeModelId;
   availableModels: FreeModelId[];

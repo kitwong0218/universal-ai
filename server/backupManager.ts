@@ -10,6 +10,7 @@ const MAX_TOTAL_FILES = 500;
 const BACKUP_FILENAME_RE = /^lingxi-backup-(\d{4}-\d{2}-\d{2})-(\d{6})\.json\.gz$/;
 
 const DATA_CONFIG_FILES = [
+  "accounts.json",
   "evolution_lessons.json",
   "external_tools.json",
   "schedules.json",
@@ -210,8 +211,9 @@ export function createColdBackup(options?: {
   const entries: BackupArchiveEntry[] = [];
   const counters = { rawBytes: 0 };
 
-  // 1. Memories store (./data/memories/)
+  // 1. Memories store (legacy ./data/memories/ + per-user ./data/users/)
   collectDirectoryRecursive(path.join(dataDir, "memories"), "data/memories", entries, counters);
+  collectDirectoryRecursive(path.join(dataDir, "users"), "data/users", entries, counters);
 
   // 2. Config, evolution lessons, schedules, shared tools, WhatsApp state
   for (const relName of DATA_CONFIG_FILES) {

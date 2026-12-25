@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentDefinition,
   AgentId,
+  AuthenticatedUser,
   ChatSession,
   ExternalToolConfig,
   FallbackConfig,
@@ -49,6 +50,7 @@ import { ChatWorkspace } from "./components/ChatWorkspace";
 import { ArtifactDrawer, type ArtifactTab } from "./components/ArtifactDrawer";
 import { MemoryModal } from "./components/MemoryModal";
 import { FallbackSettingsModal } from "./components/FallbackSettingsModal";
+import { AuthModal } from "./components/AuthModal";
 import { PlannerView } from "./components/PlannerView";
 import { CollaborativePlannerView } from "./components/CollaborativePlannerView";
 import { MemoryView } from "./components/MemoryView";
@@ -128,6 +130,8 @@ export default function App() {
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [fallbackConfig, setFallbackConfig] = useState<FallbackConfig>(getInitialFallbackConfig);
   const [fallbackModalOpen, setFallbackModalOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AuthenticatedUser | null>(null);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
   const [agents, setAgents] = useState<AgentDefinition[]>(FALLBACK_AGENTS);
 
@@ -172,6 +176,7 @@ export default function App() {
     ])
       .then(([health, agentList, catalog, diskSessions, diskMemories, diskExternalTools]) => {
         if (!active) return;
+        setCurrentUser(health.user ?? null);
         setGeminiConfigured(health.geminiConfigured);
         if (health.availableModels.includes(health.defaultModel)) {
           setModel(health.defaultModel);
@@ -269,6 +274,27 @@ export default function App() {
       .then((catalog) => setModelCatalog(catalog))
       .catch(() => undefined)
       .finally(() => setRefreshingCatalog(false));
+  };
+
+  const handleAuthStateChanged = async (user: AuthenticatedUser | null) => {
+    setCurrentUser(user);
+    const [diskSessions, diskMemories, diskExternalTools] = await Promise.all([
+      fetchStoredSessions().catch(() => []),
+      fetchStoredMemories().catch(() => []),
+      fetchStoredExternalTools().catch(() => []),
+    ]);
+    if (diskSessions.length > 0) {
+      setSessions(diskSessions);
+      setActiveSessionId(diskSessions[0].id);
+    } else {
+      const fresh = createNewSession("orchestrator");
+      setSessions([fresh]);
+      setActiveSessionId(fresh.id);
+    }
+    localMemoryRepository.saveAll(diskMemories);
+    setMemories(diskMemories);
+    saveExternalTools(diskExternalTools);
+    setExternalTools(diskExternalTools);
   };
 
   const activeSession = useMemo(() => {
@@ -618,6 +644,8 @@ export default function App() {
             activeSession ? () => downloadSessionAsMarkdown(activeSession) : undefined
           }
           geminiConfigured={geminiConfigured}
+          currentUser={currentUser}
+          onOpenAuthModal={() => setAuthModalOpen(true)}
         />
 
         {bootError && (
@@ -775,6 +803,14 @@ export default function App() {
         catalog={modelCatalog}
         refreshing={refreshingCatalog}
         onRefreshCatalog={handleRefreshModelCatalog}
+      />
+
+      {/* Account Authentication & Recovery Modal */}
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        currentUser={currentUser}
+        onAuthStateChanged={handleAuthStateChanged}
       />
     </div>
   );

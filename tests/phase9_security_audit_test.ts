@@ -566,12 +566,12 @@ async function main() {
               return {
                 id: "int_1",
                 status: "requires_action",
-                outputs: [
+                steps: [
                   {
                     type: "function_call",
                     id: "fc_1",
-                    name: "ext_create_item",
-                    arguments: { body: { name: "test" } },
+                    name: "ext_api_ext_create_item",
+                    arguments: { jsonBody: { name: "test" } },
                   },
                 ],
               };
@@ -579,12 +579,14 @@ async function main() {
             return {
               id: "int_2",
               status: "completed",
-              outputs: [{ type: "text", text: "Blocked by confirmation gate." }],
+              output_text: "Blocked by confirmation gate.",
+              steps: [],
             };
           },
         },
       };
 
+      resetConfirmationQueueForTests();
       await executeSubAgentTask({
         task: {
           taskId: "t_bypass",
@@ -616,12 +618,14 @@ async function main() {
         externalApiDispatcher: mockAgent,
         geminiClientOverride: fakeGemini,
       });
+      const queued91 = listPendingConfirmations("sess_perm");
+      resetConfirmationQueueForTests();
       await mockAgent.close();
       workflowSessionOwnership.delete(wfId);
 
       assert(
-        "9.1 伪造任意 confirmedIdempotencyKeys 无法绕过写操作确认锁",
-        !httpCalled
+        "9.1 伪造任意 confirmedIdempotencyKeys 无法绕过写操作确认锁（触发待确认且零请求外发）",
+        !httpCalled && queued91.length === 1 && queued91[0].actionType === "external_api_write"
       );
 
       // Unverified agent output with no real tool trace/citations must not pass verification
@@ -636,10 +640,12 @@ async function main() {
       const prevGroqKey = process.env.GROQ_API_KEY;
       const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
       const prevDeepSeekKey = process.env.DEEPSEEK_API_KEY;
+      const prevMockEnv = process.env.UNIVERSAL_AI_MOCK_GEMINI;
       delete process.env.GEMINI_API_KEY;
       delete process.env.GROQ_API_KEY;
       delete process.env.OPENROUTER_API_KEY;
       delete process.env.DEEPSEEK_API_KEY;
+      delete process.env.UNIVERSAL_AI_MOCK_GEMINI;
       let consistency;
       try {
         consistency = await verifyCrossAgentConsistency({
@@ -680,6 +686,7 @@ async function main() {
         if (prevGroqKey !== undefined) process.env.GROQ_API_KEY = prevGroqKey;
         if (prevOpenRouterKey !== undefined) process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
         if (prevDeepSeekKey !== undefined) process.env.DEEPSEEK_API_KEY = prevDeepSeekKey;
+        if (prevMockEnv !== undefined) process.env.UNIVERSAL_AI_MOCK_GEMINI = prevMockEnv;
       }
       assert(
         "9.3 跨 Agent 一致性校验异常时 fail-closed（不得虚报一致）",
@@ -1017,8 +1024,9 @@ async function main() {
           return { statusCode: 200, data: { charged: true } };
         });
 
+      resetConfirmationQueueForTests();
       let step = 0;
-      await runOrchestrator({
+      const finRes = await runOrchestrator({
         prompt: "Proceed with checkout",
         agentId: "executor",
         externalTools: [
@@ -1048,12 +1056,12 @@ async function main() {
                 return {
                   id: "f1",
                   status: "requires_action",
-                  outputs: [
+                  steps: [
                     {
                       type: "function_call",
                       id: "fc_pay",
-                      name: "ext_pay",
-                      arguments: { body: { amount: 99 } },
+                      name: "ext_api_ext_pay",
+                      arguments: { jsonBody: { amount: 99 } },
                     },
                   ],
                 };
@@ -1061,7 +1069,8 @@ async function main() {
               return {
                 id: "f2",
                 status: "completed",
-                outputs: [{ type: "text", text: "Requires confirmation" }],
+                output_text: "Requires confirmation",
+                steps: [],
               };
             },
           },
@@ -1071,7 +1080,9 @@ async function main() {
 
       assert(
         "15.4 即使 requireWriteConfirmation=false，资金/付款写操作仍强制要求人工确认且未发出请求",
-        !payHttpCalled
+        !payHttpCalled &&
+          (finRes.pendingConfirmations?.length ?? 0) === 1 &&
+          /高危资金|人工明确授权/.test(finRes.pendingConfirmations?.[0]?.summary ?? "")
       );
     }
 

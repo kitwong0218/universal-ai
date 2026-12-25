@@ -56,7 +56,6 @@ export function MemoryView({
   const [editContent, setEditContent] = useState("");
   const [editTags, setEditTags] = useState("");
   const [editAuthorized, setEditAuthorized] = useState(false);
-  const [editVerified, setEditVerified] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -99,7 +98,7 @@ export function MemoryView({
     setAuthorized(true);
     setVerified(false);
     setShowForm(false);
-    setNotice("已保存长期记忆条目。");
+    setNotice("已保存长期记忆条目（默认需由受信任服务端证据流程核验）。");
   };
 
   const handleStartEdit = (item: MemoryItem) => {
@@ -109,7 +108,6 @@ export function MemoryView({
     setEditContent(item.content);
     setEditTags(item.tags.join(", "));
     setEditAuthorized(item.authorized);
-    setEditVerified(Boolean(item.verified));
   };
 
   const handleSaveEdit = (e: React.FormEvent) => {
@@ -124,8 +122,6 @@ export function MemoryView({
         .map((t) => t.trim())
         .filter(Boolean),
       authorized: editAuthorized,
-      verified: editVerified,
-      confidence: editVerified ? "verified" : "provisional",
       conflictWarning: editConflictCheck.warning,
     });
     setEditingItem(null);
@@ -304,16 +300,9 @@ export function MemoryView({
                   />
                   <span>立即授权 Agent 检索使用</span>
                 </label>
-
-                <label className="inline-flex items-center gap-2 text-[13px] text-slate-700 dark:text-zinc-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={verified}
-                    onChange={(e) => setVerified(e.target.checked)}
-                    className="rounded border-slate-300 dark:border-zinc-700 text-blue-700 dark:text-blue-400 focus:ring-[#1D4ED8]"
-                  />
-                  <span>已核验证据属实</span>
-                </label>
+                <span className="inline-flex items-center text-[12px] text-slate-500 dark:text-zinc-400">
+                  已核实状态仅限服务端证据链签发
+                </span>
               </div>
             </div>
 
@@ -416,16 +405,9 @@ export function MemoryView({
                   />
                   <span>授权 Agent 检索</span>
                 </label>
-
-                <label className="inline-flex items-center gap-2 text-[13px] text-slate-700 dark:text-zinc-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={editVerified}
-                    onChange={(e) => setEditVerified(e.target.checked)}
-                    className="rounded border-slate-300 dark:border-zinc-700 text-blue-700 dark:text-blue-400 focus:ring-[#1D4ED8]"
-                  />
-                  <span>已核验证据</span>
-                </label>
+                <span className="inline-flex items-center text-[12px] text-slate-500 dark:text-zinc-400">
+                  核验徽章由服务端证据校验管控
+                </span>
               </div>
             </div>
 
@@ -483,7 +465,7 @@ export function MemoryView({
           <div className="rounded-xl border border-dashed border-slate-300 dark:border-zinc-700 bg-white dark:bg-[#14171F] px-6 py-12 text-center">
             <p className="text-[15px] font-medium text-slate-900 dark:text-zinc-100">暂无符合条件的长期记忆</p>
             <p className="mt-1.5 text-[13px] text-slate-500 dark:text-zinc-400">
-              您可以手动点击「新增记忆」，或在多 Agent 协同成果中点击「归档至长期记忆」。数据保存在当前环境 localStorage 中，防冲突与防循环已就绪。
+              您可以手动点击「新增记忆」，或在多 Agent 协同成果中点击「归档至长期记忆」。数据按当前账户或浏览器会话隔离保存，防冲突与防循环已就绪。
             </p>
           </div>
         ) : (

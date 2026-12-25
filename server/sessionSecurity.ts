@@ -3,7 +3,9 @@ import type express from "express";
 import { reportSecurityEvent } from "./securityAlert.ts";
 
 export const SESSION_COOKIE_NAME = "uai_sid";
+export const AUTH_COOKIE_NAME = "uai_auth";
 export const SESSION_TTL_SECONDS = 86400; // 24 hours
+export const AUTH_TTL_SECONDS = 7 * 86400; // 7 days
 export const MAX_CLOCK_SKEW_SECONDS = 60;
 export const CSRF_CUSTOM_HEADER_NAME = "x-requested-with";
 export const CSRF_CUSTOM_HEADER_VALUE = "UniversalAI";
@@ -14,10 +16,20 @@ export interface VerifiedSessionToken {
   exp: number;
 }
 
+export interface VerifiedAuthToken {
+  userId: string;
+  tokenVersion: number;
+  iat: number;
+  exp: number;
+}
+
 export interface SessionManager {
   signSessionToken(sessionId: string, nowSec?: number, ttlSec?: number): string;
   verifySessionToken(token: string, nowSec?: number): VerifiedSessionToken | null;
   parseAndVerifyCookieHeader(cookieHeader?: string, nowSec?: number): VerifiedSessionToken | null;
+  signAuthToken(userId: string, tokenVersion: number, nowSec?: number, ttlSec?: number): string;
+  verifyAuthToken(token: string, nowSec?: number): VerifiedAuthToken | null;
+  parseAndVerifyAuthCookieHeader(cookieHeader?: string, nowSec?: number): VerifiedAuthToken | null;
 }
 
 /**
@@ -135,10 +147,87 @@ export function createSessionManager(signingKey: Buffer): SessionManager {
     return null;
   }
 
+  function signAuthToken(
+    userId: string,
+    tokenVersion: number,
+    nowSec = Math.floor(Date.now() / 1000),
+    ttlSec = AUTH_TTL_SECONDS
+  ): string {
+    if (!/^usr_[a-f0-9]{24}$/.test(userId) || !Number.isInteger(tokenVersion) || tokenVersion < 1) {
+      throw new Error("非法的认证用户令牌参数。");
+    }
+    const iat = Math.floor(nowSec);
+    const exp = iat + Math.floor(ttlSec);
+    const payload = `auth.${userId}.${tokenVersion}.${iat}.${exp}`;
+    const sig = signPayload(payload);
+    return `${payload}.${sig}`;
+  }
+
+  function verifyAuthToken(
+    token: string,
+    nowSec = Math.floor(Date.now() / 1000)
+  ): VerifiedAuthToken | null {
+    if (typeof token !== "string" || token.length > 256) return null;
+    const parts = token.split(".");
+    if (parts.length !== 6 || parts[0] !== "auth") return null;
+    const [, userId, verStr, iatStr, expStr, providedSig] = parts;
+    if (!/^usr_[a-f0-9]{24}$/.test(userId)) return null;
+    if (!/^\d{1,6}$/.test(verStr) || !/^\d{1,12}$/.test(iatStr) || !/^\d{1,12}$/.test(expStr)) {
+      return null;
+    }
+    if (!/^[A-Za-z0-9_-]{40,64}$/.test(providedSig)) return null;
+
+    const payload = `auth.${userId}.${verStr}.${iatStr}.${expStr}`;
+    const expectedSig = signPayload(payload);
+    const bufA = Buffer.from(providedSig, "utf-8");
+    const bufB = Buffer.from(expectedSig, "utf-8");
+    if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+      return null;
+    }
+
+    const tokenVersion = Number(verStr);
+    const iat = Number(iatStr);
+    const exp = Number(expStr);
+    if (
+      !Number.isSafeInteger(tokenVersion) ||
+      tokenVersion < 1 ||
+      !Number.isSafeInteger(iat) ||
+      !Number.isSafeInteger(exp)
+    ) {
+      return null;
+    }
+    if (exp <= iat) return null;
+    if (exp - iat > AUTH_TTL_SECONDS + MAX_CLOCK_SKEW_SECONDS) return null;
+    if (iat > nowSec + MAX_CLOCK_SKEW_SECONDS) return null;
+    if (nowSec >= exp) return null;
+
+    return { userId, tokenVersion, iat, exp };
+  }
+
+  function parseAndVerifyAuthCookieHeader(
+    cookieHeader?: string,
+    nowSec = Math.floor(Date.now() / 1000)
+  ): VerifiedAuthToken | null {
+    if (!cookieHeader || typeof cookieHeader !== "string") return null;
+    const pairs = cookieHeader.split(";");
+    for (const rawPair of pairs) {
+      const idx = rawPair.indexOf("=");
+      if (idx === -1) continue;
+      const key = rawPair.slice(0, idx).trim();
+      if (key !== AUTH_COOKIE_NAME) continue;
+      const val = rawPair.slice(idx + 1).trim();
+      return verifyAuthToken(val, nowSec);
+    }
+    return null;
+  }
+
   return {
     signSessionToken,
     verifySessionToken,
     parseAndVerifyCookieHeader,
+    signAuthToken,
+    verifyAuthToken,
+    parseAndVerifyAuthCookieHeader,
   };
 }
 
@@ -232,7 +321,10 @@ function extractCookiePresence(cookieHeader?: string): boolean {
   if (!cookieHeader || typeof cookieHeader !== "string") return false;
   return cookieHeader
     .split(";")
-    .some((pair) => pair.split("=")[0]?.trim() === SESSION_COOKIE_NAME);
+    .some((pair) => {
+      const key = pair.split("=")[0]?.trim();
+      return key === SESSION_COOKIE_NAME || key === AUTH_COOKIE_NAME;
+    });
 }
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);

@@ -45,26 +45,15 @@ import {
   formatConfirmationPrompt,
   type PendingConfirmation,
 } from "../tools/confirmationLock.ts";
+import {
+  scanAndEvaluateOpportunities,
+  verifyOpportunitySource,
+} from "../tools/opportunityScanner.ts";
+import { saveStoredOpportunitiesForOwner } from "../storage/localStore.ts";
 import { getAgentById, type AgentId } from "./registry.ts";
 
-const HIGH_RISK_COMMITMENT_RE =
-  /(\/pay(?:ment|out)?\b|\/checkout\b|\/charge\b|\/purchase\b|\/billing\b|\/subscribe\b|\/transfer\b|\/deposit\b|\/withdraw\b|\/contract\b|\/sign(?:ature|ing)?\b|\/legal\b|付款|支付|扣款|转账|充值|押金|保证金|下单|购买|签约|合同|法律承诺|信用卡|银行卡|credit[_\s-]?card|card[_\s-]?number|bank[_\s-]?account|iban|swift)/i;
-
-export function detectHighRiskCommitment(params: {
-  url?: string;
-  toolName?: string;
-  description?: string;
-  body?: unknown;
-}): string | null {
-  const haystack = [
-    params.url ?? "",
-    params.toolName ?? "",
-    params.description ?? "",
-    params.body !== undefined ? JSON.stringify(params.body).slice(0, 1500) : "",
-  ].join(" ");
-  const match = haystack.match(HIGH_RISK_COMMITMENT_RE);
-  return match ? `检测到敏感操作特征「${match[0].slice(0, 32)}」` : null;
-}
+import { detectHighRiskCommitment } from "../tools/confirmationLock.ts";
+export { detectHighRiskCommitment };
 
 export interface MemoryItemPayload {
   id: string;
@@ -960,6 +949,64 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
           });
           resultPayload = art as unknown as Record<string, unknown>;
           trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: art.ok ? `已提取网页正文（${art.charCount} 字）` : "网页正文提取失败", status: art.ok ? "ok" : "error", durationMs: art.durationMs, detail: art.ok ? (art.title || art.url) : (art.error ?? ""), timestamp: nowIso() });
+        }
+      } else if (fnName === "scan_earning_opportunities") {
+        if (!enableWebReader) {
+          resultPayload = { ok: false, error: `权限越权拦截：当前 Agent [${agent.name}] 无权扫描外部赚钱机会。` };
+          trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: "机会扫描权限拦截", status: "error", durationMs: Date.now() - t0, detail: "未授权机会扫描已拦截。", timestamp: nowIso() });
+        } else {
+          const scanReport = await scanAndEvaluateOpportunities({
+            query: typeof args.query === "string" ? args.query : "",
+            verifyLiveUrls: args.verifyLiveUrls !== false,
+            signal: req.signal,
+            dispatcher: req.externalApiDispatcher,
+          });
+          if (req.executionContext?.sessionId) {
+            try {
+              saveStoredOpportunitiesForOwner(
+                req.executionContext.sessionId,
+                scanReport.items.map((item) => ({
+                  ...item.opportunity,
+                  discovery: item.discovery,
+                  credibility: item.credibility,
+                }))
+              );
+            } catch {
+              // Non-fatal if caller sessionId is synthetic in unit test
+            }
+          }
+          resultPayload = scanReport as unknown as Record<string, unknown>;
+          trace.push({
+            id: `tr-${trace.length + 1}`,
+            kind: "tool_result",
+            label: `完成 RM 0 机会扫描（发现 ${scanReport.totalDiscovered} 条 / 可审 ${scanReport.acceptedForReviewCount} 条）`,
+            status: "ok",
+            durationMs: Date.now() - t0,
+            detail: `可达链接 ${scanReport.verifiedReachableCount} 条，拦截 ${scanReport.rejectedCount} 条`,
+            timestamp: nowIso(),
+          });
+        }
+      } else if (fnName === "verify_opportunity_source") {
+        if (!enableWebReader) {
+          resultPayload = { ok: false, error: `权限越权拦截：当前 Agent [${agent.name}] 无权核验外部机会链接。` };
+          trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: "机会核验权限拦截", status: "error", durationMs: Date.now() - t0, detail: "未授权机会核验已拦截。", timestamp: nowIso() });
+        } else {
+          const cred = await verifyOpportunitySource({
+            sourceUrl: String(args.sourceUrl ?? ""),
+            title: typeof args.title === "string" ? args.title : undefined,
+            signal: req.signal,
+            dispatcher: req.externalApiDispatcher,
+          });
+          resultPayload = cred as unknown as Record<string, unknown>;
+          trace.push({
+            id: `tr-${trace.length + 1}`,
+            kind: "tool_result",
+            label: cred.sourceReachable ? "机会来源链接核验可达" : "机会来源链接不可达或受限",
+            status: cred.sourceReachable ? "ok" : "error",
+            durationMs: Date.now() - t0,
+            detail: cred.evidenceSummary,
+            timestamp: nowIso(),
+          });
         }
       } else if (fnName === "create_scheduled_task") {
         if (!enableScheduler) {

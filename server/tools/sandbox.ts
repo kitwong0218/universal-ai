@@ -54,6 +54,8 @@ const FORBIDDEN_SANDBOX_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\bchild_process\b/, label: "child_process" },
   { re: /\bworker_threads\b/, label: "worker_threads" },
   { re: /\bWebAssembly\b/, label: "WebAssembly" },
+  { re: /\b__realProcess\b/, label: "沙箱内部保留标识符 (__realProcess)" },
+  { re: /\bgetBuiltinModule\b/, label: "Node getBuiltinModule" },
   { re: /\bconstructor\s*\.\s*constructor\b/, label: "构造器逃逸链 (constructor.constructor)" },
 ];
 
@@ -406,16 +408,21 @@ export async function executeInSandbox(
   }
 
   const scriptPath = path.join(tempDir, "exec.js");
+  const serializedUserCode = JSON.stringify(code);
   const runnerContent = `
 "use strict";
-Object.freeze(Object.prototype);
-Object.freeze(Array.prototype);
-Object.freeze(String.prototype);
-Object.freeze(Number.prototype);
-Object.freeze(Boolean.prototype);
-Object.freeze(Function.prototype);
+const __vm = require("node:vm");
+const __stdoutWrite = process.stdout.write.bind(process.stdout);
+const __stderrWrite = process.stderr.write.bind(process.stderr);
+const __defer = setImmediate;
 
-const __realProcess = process;
+try {
+  Object.defineProperty(process, "getBuiltinModule", { value: undefined, writable: false, configurable: false });
+} catch {}
+try {
+  Object.defineProperty(process, "dlopen", { value: undefined, writable: false, configurable: false });
+} catch {}
+
 globalThis.process = undefined;
 globalThis.require = undefined;
 globalThis.module = undefined;
@@ -431,28 +438,6 @@ globalThis.clearInterval = undefined;
 globalThis.clearImmediate = undefined;
 globalThis.queueMicrotask = undefined;
 globalThis.global = undefined;
-globalThis.globalThis.globalThis = globalThis;
-const __blockedFn = function(...args) {
-  throw new Error("Dynamic code generation via Function constructor is disabled in sandbox.");
-};
-globalThis.Function = __blockedFn;
-try {
-  const __asyncFnProto = Object.getPrototypeOf(async function() {});
-  if (__asyncFnProto && __asyncFnProto.constructor) {
-    Object.defineProperty(__asyncFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
-  }
-  const __genFnProto = Object.getPrototypeOf(function*() {});
-  if (__genFnProto && __genFnProto.constructor) {
-    Object.defineProperty(__genFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
-  }
-  const __asyncGenFnProto = Object.getPrototypeOf(async function*() {});
-  if (__asyncGenFnProto && __asyncGenFnProto.constructor) {
-    Object.defineProperty(__asyncGenFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
-  }
-  Object.defineProperty(Function.prototype, "constructor", { value: __blockedFn, writable: false, configurable: false });
-} catch {
-  // Ignore if runtime freezes constructor property
-}
 
 const __logs = [];
 const __pushLog = (prefix, args) => {
@@ -466,18 +451,58 @@ const __pushLog = (prefix, args) => {
   __logs.push(prefix + formatted);
 };
 
-globalThis.console = Object.freeze({
+const __frozenConsole = Object.freeze({
   log: (...args) => __pushLog("", args),
   info: (...args) => __pushLog("[INFO] ", args),
   warn: (...args) => __pushLog("[WARN] ", args),
   error: (...args) => __pushLog("[ERROR] ", args),
 });
 
-async function __run() {
-  ${code}
-}
+const __sandboxEnv = Object.create(null);
+__sandboxEnv.console = __frozenConsole;
 
-__run().then(res => {
+const __ctx = __vm.createContext(__sandboxEnv, {
+  name: "universal-ai-sandbox",
+  codeGeneration: { strings: false, wasm: false },
+});
+
+// Harden prototypes and strip constructor code-gen inside the isolated VM context
+__vm.runInContext(\`
+  "use strict";
+  Object.freeze(Object.prototype);
+  Object.freeze(Array.prototype);
+  Object.freeze(String.prototype);
+  Object.freeze(Number.prototype);
+  Object.freeze(Boolean.prototype);
+  Object.freeze(Function.prototype);
+  globalThis.globalThis = globalThis;
+  const __blockedFn = function() {
+    throw new Error("Dynamic code generation via Function constructor is disabled in sandbox.");
+  };
+  globalThis.Function = __blockedFn;
+  try {
+    const __asyncFnProto = Object.getPrototypeOf(async function() {});
+    if (__asyncFnProto && __asyncFnProto.constructor) {
+      Object.defineProperty(__asyncFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
+    }
+    const __genFnProto = Object.getPrototypeOf(function*() {});
+    if (__genFnProto && __genFnProto.constructor) {
+      Object.defineProperty(__genFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
+    }
+    const __asyncGenFnProto = Object.getPrototypeOf(async function*() {});
+    if (__asyncGenFnProto && __asyncGenFnProto.constructor) {
+      Object.defineProperty(__asyncGenFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
+    }
+    Object.defineProperty(Function.prototype, "constructor", { value: __blockedFn, writable: false, configurable: false });
+  } catch {}
+\`, __ctx);
+
+const __userCode = ${serializedUserCode};
+const __wrappedScript = "(async function() {\\n" + __userCode + "\\n})()";
+
+Promise.resolve().then(() => {
+  return __vm.runInContext(__wrappedScript, __ctx, { timeout: ${EXECUTION_TIMEOUT_MS}, breakOnSigint: true });
+}).then(res => {
   let serialized = "";
   if (res !== undefined) {
     try {
@@ -486,9 +511,17 @@ __run().then(res => {
       serialized = String(res);
     }
   }
-  __realProcess.stdout.write(JSON.stringify({ success: true, stdout: __logs, returnValue: serialized }));
+  __stdoutWrite(JSON.stringify({ success: true, stdout: __logs, returnValue: serialized }));
 }).catch(err => {
-  __realProcess.stdout.write(JSON.stringify({ success: false, stdout: __logs, error: err && err.message ? String(err.message) : String(err) }));
+  const errMsg = err && err.message ? String(err.message) : String(err);
+  if (err && err.name === "SyntaxError" && typeof err.stack === "string") {
+    __stderrWrite(err.stack + "\\n");
+    __defer(() => {
+      __stdoutWrite(JSON.stringify({ success: false, stdout: __logs, error: errMsg }));
+    });
+    return;
+  }
+  __stdoutWrite(JSON.stringify({ success: false, stdout: __logs, error: errMsg }));
 });
 `;
 

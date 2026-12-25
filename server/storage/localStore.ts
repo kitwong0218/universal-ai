@@ -491,7 +491,21 @@ export function saveStoredSessionForOwner(
   if (existing && existing.ownerSessionId !== ownerSessionId) {
     throw new LocalStorageSecurityError(403, "FORBIDDEN", "无权覆盖其他会话的历史记录。");
   }
-  return saveStoredSession({ ...clean, ownerSessionId });
+
+  const filePath = resolveSafeSessionFilePath(clean.id);
+  // Enforce MAX_SESSIONS strictly within this owner's own quota (prevents cross-user eviction DoS)
+  if (!fs.existsSync(filePath)) {
+    const ownerSessions = listStoredSessionsForOwner(ownerSessionId);
+    if (ownerSessions.length >= MAX_SESSIONS) {
+      const oldest = ownerSessions[ownerSessions.length - 1];
+      if (oldest) {
+        deleteStoredSession(oldest.id);
+      }
+    }
+  }
+  const bound: StoredChatSession = { ...clean, ownerSessionId };
+  atomicWriteJson(filePath, bound, MAX_SESSION_BYTES);
+  return bound;
 }
 
 export function renameStoredSessionForOwner(
@@ -533,7 +547,7 @@ function getOwnerScopeDir(ownerSessionId: string): string {
 
 function resolveOwnerJsonPath(
   ownerSessionId: string,
-  fileName: "memories.json" | "verified_memories.json" | "external_tools.json"
+  fileName: "memories.json" | "verified_memories.json" | "external_tools.json" | "opportunities.json"
 ): string {
   const dir = getOwnerScopeDir(ownerSessionId);
   const resolved = path.resolve(dir, fileName);
@@ -767,7 +781,7 @@ function resolveRootJsonPath(fileName: "whatsapp_state.json"): string {
   return resolved;
 }
 
-function sanitizeExternalToolConfig(raw: unknown): ExternalToolConfig | null {
+export function sanitizeExternalToolConfig(raw: unknown): ExternalToolConfig | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const id = typeof obj.id === "string" ? obj.id.trim() : "";
@@ -940,4 +954,112 @@ export function saveWhatsAppState(state: PersistedWhatsAppState): void {
     512 * 1024
   );
 }
+
+const MAX_OPPORTUNITIES_PER_OWNER = 200;
+const MAX_OPPORTUNITIES_BYTES = 1024 * 1024;
+
+export function listStoredOpportunitiesForOwner<T = Record<string, unknown>>(ownerSessionId: string): T[] {
+  const filePath = resolveOwnerJsonPath(ownerSessionId, "opportunities.json");
+  const raw = readJsonFileSafe<{ items?: unknown[] } | unknown[]>(filePath);
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray(raw.items)
+      ? raw.items
+      : [];
+  return list
+    .filter((item) => item && typeof item === "object" && !Array.isArray(item))
+    .slice(0, MAX_OPPORTUNITIES_PER_OWNER) as T[];
+}
+
+export function saveStoredOpportunitiesForOwner<T extends Record<string, unknown>>(
+  ownerSessionId: string,
+  items: T[]
+): T[] {
+  const bounded = items.slice(0, MAX_OPPORTUNITIES_PER_OWNER);
+  const filePath = resolveOwnerJsonPath(ownerSessionId, "opportunities.json");
+  atomicWriteJson(
+    filePath,
+    {
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+      ownerSessionId,
+      items: bounded,
+    },
+    MAX_OPPORTUNITIES_BYTES
+  );
+  return bounded;
+}
+
+/**
+ * Safely migrates verified server-owned anonymous browser data (from the caller's HMAC-verified
+ * uai_sid cookie only—NEVER from client-supplied IDs) into an authenticated user account owner scope.
+ */
+export function migrateAnonymousOwnerDataToUser(
+  anonSessionId: string,
+  userOwnerId: string
+): { migratedSessions: number; migratedMemories: number; migratedTools: number } {
+  if (
+    !anonSessionId ||
+    !VALID_ID_RE.test(anonSessionId) ||
+    !userOwnerId ||
+    !VALID_ID_RE.test(userOwnerId) ||
+    anonSessionId === userOwnerId
+  ) {
+    return { migratedSessions: 0, migratedMemories: 0, migratedTools: 0 };
+  }
+
+  let migratedSessions = 0;
+  let migratedMemories = 0;
+  let migratedTools = 0;
+
+  // 1. Migrate sessions strictly belonging to anonSessionId
+  const anonSessions = listStoredSessionsForOwner(anonSessionId);
+  for (const s of anonSessions) {
+    const filePath = resolveSafeSessionFilePath(s.id);
+    const reassigned: StoredChatSession = {
+      ...s,
+      ownerSessionId: userOwnerId,
+      updatedAt: new Date().toISOString(),
+    };
+    atomicWriteJson(filePath, reassigned, MAX_SESSION_BYTES);
+    migratedSessions += 1;
+  }
+
+  // 2. Merge memories into userOwnerId scope (never elevating untrusted items)
+  const anonMemories = listStoredMemoriesForOwner(anonSessionId).items;
+  if (anonMemories.length > 0) {
+    const existingUserMemories = listStoredMemoriesForOwner(userOwnerId).items;
+    const seenIds = new Set(existingUserMemories.map((m) => m.id));
+    const merged = [...existingUserMemories];
+    for (const m of anonMemories) {
+      if (seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
+      merged.push({ ...m, ownerSessionId: userOwnerId });
+      migratedMemories += 1;
+    }
+    if (migratedMemories > 0) {
+      writeOwnerMemories(userOwnerId, merged.slice(0, MAX_MEMORIES));
+    }
+  }
+
+  // 3. Merge external tools into userOwnerId scope
+  const anonTools = listStoredExternalToolsForOwner(anonSessionId);
+  if (anonTools.length > 0) {
+    const existingUserTools = listStoredExternalToolsForOwner(userOwnerId);
+    const seenToolIds = new Set(existingUserTools.map((t) => t.id));
+    const mergedTools = [...existingUserTools];
+    for (const t of anonTools) {
+      if (seenToolIds.has(t.id)) continue;
+      seenToolIds.add(t.id);
+      mergedTools.push(t);
+      migratedTools += 1;
+    }
+    if (migratedTools > 0) {
+      saveStoredExternalToolsForOwner(mergedTools.slice(0, MAX_EXTERNAL_TOOLS), userOwnerId);
+    }
+  }
+
+  return { migratedSessions, migratedMemories, migratedTools };
+}
+
 

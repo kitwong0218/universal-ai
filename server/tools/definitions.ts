@@ -280,26 +280,67 @@ export function buildBuiltinTools(options: {
   }
 
   if (options.enableWebReader) {
-    tools.push({
-      type: "function",
-      name: "read_webpage_article",
-      description:
-        "通过安全 SSRF 防护网络客户端抓取公网网页，并自动剥离脚本/导航/广告等噪音，提取干净的长文正文。",
-      parameters: {
-        type: "object",
-        properties: {
-          url: {
-            type: "string",
-            description: "目标公网 HTTP/HTTPS 网页地址。",
+    tools.push(
+      {
+        type: "function",
+        name: "read_webpage_article",
+        description:
+          "通过安全 SSRF 防护网络客户端抓取公网网页，并自动剥离脚本/导航/广告等噪音，提取干净的长文正文。",
+        parameters: {
+          type: "object",
+          properties: {
+            url: {
+              type: "string",
+              description: "目标公网 HTTP/HTTPS 网页地址。",
+            },
+            maxChars: {
+              type: "number",
+              description: "最大提取字符数（默认 12000，最高 20000）。",
+            },
           },
-          maxChars: {
-            type: "number",
-            description: "最大提取字符数（默认 12000，最高 20000）。",
+          required: ["url"],
+        },
+      },
+      {
+        type: "function",
+        name: "scan_earning_opportunities",
+        description:
+          "执行分阶段 RM 0 零启动资金赚钱机会自动发现流水线（1.公开数据源采集 -> 2.链接可达性与马来西亚资格验证 -> 3.RM 0 风险与诈骗过滤 -> 4.净收益/时薪排名）。绝不自动付款、签约或注册账号。",
+        parameters: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description: "可选检索关键词，例如 automation、typescript、data、remote。",
+            },
+            verifyLiveUrls: {
+              type: "boolean",
+              description: "是否实时探测候选链接 HTTP 可访问性与过期状态（默认 true）。",
+            },
           },
         },
-        required: ["url"],
       },
-    });
+      {
+        type: "function",
+        name: "verify_opportunity_source",
+        description:
+          "独立验证单个赚钱机会来源链接的 HTTP 可达性、有效状态与马来西亚参与资格（阶段 2 可信度校验）。",
+        parameters: {
+          type: "object",
+          properties: {
+            sourceUrl: {
+              type: "string",
+              description: "待核验的公网 HTTP/HTTPS 机会链接。",
+            },
+            title: {
+              type: "string",
+              description: "机会标题上下文。",
+            },
+          },
+          required: ["sourceUrl"],
+        },
+      }
+    );
   }
 
   if (options.enableScheduler) {

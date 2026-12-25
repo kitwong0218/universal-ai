@@ -1,6 +1,7 @@
 import type {
   AgentDefinition,
   AgentId,
+  AuthenticatedUser,
   CitationItem,
   ExternalApiResult,
   ExternalToolConfig,
@@ -360,3 +361,71 @@ export async function saveExternalToolsToDisk(
   );
   return Array.isArray(data.tools) ? data.tools : tools;
 }
+
+export interface AuthStateResponse {
+  ok: boolean;
+  authModel: "anonymous_hmac_session" | "authenticated_account";
+  authLevel?: string;
+  isAuthenticatedUser: boolean;
+  user: AuthenticatedUser | null;
+}
+
+export async function fetchAuthMe(): Promise<AuthStateResponse> {
+  const res = await fetch("/api/auth/me", {
+    credentials: "same-origin",
+    headers: { "X-Requested-With": "UniversalAI" },
+  });
+  if (!res.ok) {
+    throw new Error("无法获取当前账户登录状态。");
+  }
+  return (await res.json()) as AuthStateResponse;
+}
+
+export async function registerAccountApi(params: {
+  username: string;
+  password: string;
+  claimAnonymousData?: boolean;
+}): Promise<{
+  ok: boolean;
+  user: AuthenticatedUser;
+  recoveryCode: string;
+  migratedCounts: { migratedSessions: number; migratedMemories: number; migratedTools: number };
+}> {
+  return postJson("/api/auth/register", params);
+}
+
+export async function loginAccountApi(params: {
+  username: string;
+  password: string;
+  claimAnonymousData?: boolean;
+}): Promise<{
+  ok: boolean;
+  user: AuthenticatedUser;
+  migratedCounts: { migratedSessions: number; migratedMemories: number; migratedTools: number };
+}> {
+  return postJson("/api/auth/login", params);
+}
+
+export async function recoverAccountApi(params: {
+  username: string;
+  recoveryCode: string;
+  newPassword: string;
+}): Promise<{
+  ok: boolean;
+  user: AuthenticatedUser;
+  newRecoveryCode: string;
+}> {
+  return postJson("/api/auth/recover", params);
+}
+
+export async function logoutAccountApi(): Promise<AuthStateResponse> {
+  return postJson("/api/auth/logout", {});
+}
+
+export async function scanOpportunitiesApi(params?: {
+  query?: string;
+  verifyLiveUrls?: boolean;
+}): Promise<{ ok: boolean; report: Record<string, unknown> }> {
+  return postJson("/api/opportunities/scan", params ?? {});
+}
+
