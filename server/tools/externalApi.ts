@@ -246,7 +246,23 @@ export async function callExternalApi(
   const ledger = req.idempotencyContext?.ledger ?? executionLedger;
   let activeIdempotencyKey: string | undefined;
 
-  if (policy.sideEffect === "write" && req.idempotencyContext) {
+  if (policy.sideEffect === "write") {
+    if (!req.idempotencyContext) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: "IDEMPOTENCY_CONTEXT_REQUIRED",
+        url: req.url,
+        contentType: "",
+        data: null,
+        truncated: false,
+        durationMs: Date.now() - start,
+        error: "外部写操作必须提供 idempotencyContext（强制经由 Execution Ledger），已拒绝并确保 0 请求外发。",
+        sideEffect: "write",
+        requiresUserConfirmation: true,
+      };
+    }
+
     const slot = ledger.acquireWriteSlot({
       sessionId: req.idempotencyContext.sessionId || "default-session",
       workflowId: req.idempotencyContext.workflowId || "default",

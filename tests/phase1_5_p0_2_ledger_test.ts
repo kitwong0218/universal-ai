@@ -6,6 +6,7 @@ import { callExternalApi } from "../server/tools/externalApi.ts";
 import {
   ExecutionLedger,
   canonicalizeJson,
+  computeLedgerEnvelopeMac,
   generateIdempotencyKey,
 } from "../server/tools/executionLedger.ts";
 import {
@@ -709,9 +710,388 @@ async function main(): Promise<void> {
         "2.11 Post-send ledger persist failure returns uncertain_side_effect + requiresUserConfirmation",
         psRes.ok === false &&
           psRes.ledgerStatus === "uncertain_side_effect" &&
-          psRes.requiresUserConfirmation === true,
-        `ok=${psRes.ok} status=${psRes.ledgerStatus}`
+          psRes.requiresUserConfirmation === true &&
+          postSendLedger.getHealthStatus().state === "non_file_rejected",
+        `ok=${psRes.ok} status=${psRes.ledgerStatus} health=${postSendLedger.getHealthStatus().state}`
       );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. HMAC-SHA256 Integrity Auth, T1-T8 Tampering, Rotation & Mandatory Context
+    // -------------------------------------------------------------------------
+    console.log("\n--- 3. HMAC-SHA256 Integrity Auth, T1-T8 Tampering & Rotation ---");
+    {
+      const keyV1 = "ledger-hmac-primary-secret-key-v1-9f8e7d6c5b4a3210";
+      const keyV2 = "ledger-hmac-rotated-secret-key-v2-1a2b3c4d5e6f7890";
+      const wrongKey = "ledger-hmac-wrong-secret-key-xxxx-0011223344556677";
+
+      const seedSignedV2 = async (targetFile: string) => {
+        fs.rmSync(targetFile, { force: true, recursive: true });
+        const l = new ExecutionLedger({
+          persistPath: targetFile,
+          hmacSecret: keyV1,
+          hmacKeyId: "k1",
+          isProduction: true,
+        });
+        const mock = new MockAgent();
+        mock.disableNetConnect();
+        mock
+          .get("https://93.184.216.34")
+          .intercept({ path: "/hmac-pay", method: "POST" })
+          .reply(201, { paid: true, amount: 10 }, { headers: { "content-type": "application/json" } });
+        const res = await callExternalApi(
+          {
+            url: "https://93.184.216.34/hmac-pay",
+            method: "POST",
+            sideEffect: "write",
+            body: { amount: 10 },
+            idempotencyContext: {
+              sessionId: "user_A",
+              workflowId: "wf_1",
+              taskId: "t_1",
+              toolName: "pay_tool",
+              args: { amount: 10 },
+              ledger: l,
+            },
+          },
+          undefined,
+          mock
+        );
+        await mock.close();
+        const envelope = JSON.parse(fs.readFileSync(targetFile, "utf-8"));
+        return { key: res.idempotencyKey!, envelope };
+      };
+
+      const verifyTamperBlockedZeroEgress = async (
+        label: string,
+        mutateFn: (env: any) => any,
+        expectedState = "integrity_failed",
+        ledgerOpts?: Partial<ConstructorParameters<typeof ExecutionLedger>[0]>
+      ) => {
+        const f = path.join(tempDir, `tamper_${label.replace(/[^a-z0-9]/gi, "_")}.json`);
+        const { envelope } = await seedSignedV2(f);
+        const mutated = mutateFn(structuredClone(envelope));
+        fs.writeFileSync(f, JSON.stringify(mutated, null, 2), "utf-8");
+
+        const verifier = new ExecutionLedger({
+          persistPath: f,
+          hmacSecret: keyV1,
+          hmacKeyId: "k1",
+          isProduction: true,
+          ...ledgerOpts,
+        });
+        let hits = 0;
+        const mock = new MockAgent();
+        mock.disableNetConnect();
+        mock
+          .get("https://93.184.216.34")
+          .intercept({ path: "/hmac-pay", method: "POST" })
+          .reply(() => {
+            hits += 1;
+            return { statusCode: 201, data: { paid: true, duplicate: true } };
+          });
+        const res = await callExternalApi(
+          {
+            url: "https://93.184.216.34/hmac-pay",
+            method: "POST",
+            sideEffect: "write",
+            body: { amount: 10 },
+            idempotencyContext: {
+              sessionId: "user_A",
+              workflowId: "wf_1",
+              taskId: "t_1",
+              toolName: "pay_tool",
+              args: { amount: 10 },
+              ledger: verifier,
+            },
+          },
+          undefined,
+          mock
+        );
+        await mock.close();
+        check(
+          label,
+          verifier.getHealthStatus().state === expectedState &&
+            res.ok === false &&
+            res.status === 503 &&
+            hits === 0,
+          `state=${verifier.getHealthStatus().state} status=${res.status} hits=${hits}`
+        );
+      };
+
+      // T0: Confirm schemaVersion 2 envelope fields written cleanly
+      {
+        const f0 = path.join(tempDir, "signed_v2_check.json");
+        const { envelope } = await seedSignedV2(f0);
+        check(
+          "3.0 Ledger persists schemaVersion 2 envelope with keyId, recordCount, and 64-hex HMAC integrityMac",
+          envelope.schemaVersion === 2 &&
+            envelope.keyId === "k1" &&
+            envelope.recordCount === 1 &&
+            typeof envelope.integrityMac === "string" &&
+            /^[a-f0-9]{64}$/i.test(envelope.integrityMac)
+        );
+      }
+
+      // T1: cachedResult tampering
+      await verifyTamperBlockedZeroEgress("3.1 [T1] Tampered cachedResult blocked with 0 outbound writes", (env) => {
+        env.records[0].cachedResult.data = { paid: true, amount: 999999, forged: true };
+        return env;
+      });
+
+      // T2: sessionId & workflowId tampering
+      await verifyTamperBlockedZeroEgress("3.2 [T2] Tampered sessionId/workflowId blocked with 0 outbound writes", (env) => {
+        env.records[0].sessionId = "user_ATTACKER";
+        env.records[0].workflowId = "wf_FORGED";
+        return env;
+      });
+
+      // T2b: executionAttempt forgery
+      await verifyTamperBlockedZeroEgress("3.3 [T2b] Forged executionAttempt blocked with 0 outbound writes", (env) => {
+        env.records[0].executionAttempt = 99;
+        return env;
+      });
+
+      // T3: succeeded downgraded to failed
+      await verifyTamperBlockedZeroEgress("3.4 [T3] Status downgrade succeeded->failed blocked with 0 outbound writes", (env) => {
+        env.records[0].status = "failed";
+        delete env.records[0].cachedResult;
+        return env;
+      });
+
+      // T4: expiresAt backdated
+      await verifyTamperBlockedZeroEgress("3.5 [T4] Backdated expiresAt blocked with 0 outbound writes", (env) => {
+        env.records[0].expiresAt = Date.now() - 1000;
+        return env;
+      });
+
+      // T5: records deleted / truncated (both with unchanged recordCount and forged recordCount)
+      await verifyTamperBlockedZeroEgress("3.6 [T5a] Record deletion (recordCount mismatch) blocked with 0 outbound writes", (env) => {
+        env.records = [];
+        return env;
+      });
+      await verifyTamperBlockedZeroEgress("3.7 [T5b] Record deletion with forged recordCount blocked by envelope MAC", (env) => {
+        env.records = [];
+        env.recordCount = 0;
+        return env;
+      });
+
+      // T8: Fake 64-hex idempotency key
+      await verifyTamperBlockedZeroEgress("3.8 [T8] Forged 64-hex idempotencyKey blocked with 0 outbound writes", (env) => {
+        env.records[0].idempotencyKey = "f".repeat(64);
+        return env;
+      });
+
+      // Valid MAC covering a tampered bad-schema record must still fail schema validation
+      await verifyTamperBlockedZeroEgress(
+        "3.9 Validly signed envelope containing invalid status still fails schema check",
+        (env) => {
+          env.records[0].status = "magic_bypass";
+          env.integrityMac = computeLedgerEnvelopeMac(keyV1, {
+            schemaVersion: 2,
+            keyId: env.keyId,
+            updatedAt: env.updatedAt,
+            recordCount: env.recordCount,
+            records: env.records,
+          });
+          return env;
+        },
+        "corrupt"
+      );
+
+      // HMAC key missing in production -> fail-closed 0 outbound writes
+      {
+        const fMiss = path.join(tempDir, "key_missing_prod.json");
+        const lMiss = new ExecutionLedger({ persistPath: fMiss, hmacSecret: "", isProduction: true });
+        let missHits = 0;
+        const mock = new MockAgent();
+        mock.disableNetConnect();
+        mock.get("https://93.184.216.34").intercept({ path: "/miss", method: "POST" }).reply(() => {
+          missHits += 1;
+          return { statusCode: 200, data: "bad" };
+        });
+        const res = await callExternalApi(
+          {
+            url: "https://93.184.216.34/miss",
+            method: "POST",
+            sideEffect: "write",
+            idempotencyContext: { sessionId: "s", workflowId: "w", taskId: "t", toolName: "op", args: null, ledger: lMiss },
+          },
+          undefined,
+          mock
+        );
+        await mock.close();
+        check(
+          "3.10 Missing LEDGER_HMAC_SECRET in production fails closed (key_missing, 0 outbound writes)",
+          lMiss.getHealthStatus().state === "key_missing" && res.status === 503 && missHits === 0,
+          `state=${lMiss.getHealthStatus().state} hits=${missHits}`
+        );
+      }
+
+      // Wrong HMAC secret -> integrity_failed & 0 outbound writes
+      await verifyTamperBlockedZeroEgress(
+        "3.11 Wrong LEDGER_HMAC_SECRET fails verification with 0 outbound writes",
+        (env) => env,
+        "integrity_failed",
+        { hmacSecret: wrongKey, hmacKeyId: "k1" }
+      );
+
+      // Zero-downtime key rotation: k1 signed -> load with k2 active + k1 in previousSecrets -> re-signed as k2!
+      {
+        const fRot = path.join(tempDir, "key_rotation.json");
+        await seedSignedV2(fRot);
+        const rotatedLedger = new ExecutionLedger({
+          persistPath: fRot,
+          hmacSecret: keyV2,
+          hmacKeyId: "k2",
+          previousHmacSecrets: { k1: keyV1 },
+          isProduction: true,
+        });
+        const slot = rotatedLedger.acquireWriteSlot({
+          sessionId: "user_A",
+          workflowId: "wf_1",
+          taskId: "t_1",
+          toolName: "pay_tool",
+          method: "POST",
+          url: "https://93.184.216.34/hmac-pay",
+          args: { amount: 10 },
+        });
+        const rotatedEnvelope = JSON.parse(fs.readFileSync(fRot, "utf-8"));
+        // Verify rotated file now loads with ONLY keyV2 (k1 removed)
+        const afterDropOldKey = new ExecutionLedger({
+          persistPath: fRot,
+          hmacSecret: keyV2,
+          hmacKeyId: "k2",
+          isProduction: true,
+        });
+        const slot2 = afterDropOldKey.acquireWriteSlot({
+          sessionId: "user_A",
+          workflowId: "wf_1",
+          taskId: "t_1",
+          toolName: "pay_tool",
+          method: "POST",
+          url: "https://93.184.216.34/hmac-pay",
+          args: { amount: 10 },
+        });
+        check(
+          "3.12 Key rotation verifies previous k1, preserves cached replay, re-signs as k2 cleanly",
+          slot.action === "return_cached" &&
+            rotatedEnvelope.keyId === "k2" &&
+            slot2.action === "return_cached" &&
+            afterDropOldKey.getHealthStatus().state === "ok",
+          `envKeyId=${rotatedEnvelope.keyId} slot=${slot.action} slot2=${slot2.action}`
+        );
+      }
+
+      // Unsigned v1 ledger rejected by default, migrated only with explicit opt-in
+      {
+        const fV1 = path.join(tempDir, "legacy_v1.json");
+        const v1Key = generateIdempotencyKey({
+          sessionId: "user_A",
+          workflowId: "wf_1",
+          taskId: "t_v1",
+          toolName: "pay",
+          method: "POST",
+          url: "https://93.184.216.34/v1",
+          args: { n: 1 },
+        });
+        fs.writeFileSync(
+          fV1,
+          JSON.stringify({
+            schemaVersion: 1,
+            updatedAt: Date.now(),
+            records: [
+              {
+                idempotencyKey: v1Key,
+                sessionId: "user_A",
+                workflowId: "wf_1",
+                taskId: "t_v1",
+                toolName: "pay",
+                sideEffect: "write",
+                method: "POST",
+                url: "https://93.184.216.34/v1",
+                status: "uncertain_side_effect",
+                executionAttempt: 1,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+                expiresAt: Date.now() + 60_000,
+              },
+            ],
+          }),
+          "utf-8"
+        );
+        const deniedV1 = new ExecutionLedger({
+          persistPath: fV1,
+          hmacSecret: keyV1,
+          hmacKeyId: "k1",
+          isProduction: true,
+        });
+        const deniedSlot = deniedV1.acquireWriteSlot({
+          sessionId: "user_A",
+          workflowId: "wf_1",
+          taskId: "t_v1",
+          toolName: "pay",
+          method: "POST",
+          url: "https://93.184.216.34/v1",
+          args: { n: 1 },
+        });
+        const migratedV1 = new ExecutionLedger({
+          persistPath: fV1,
+          hmacSecret: keyV1,
+          hmacKeyId: "k1",
+          isProduction: true,
+          allowUnsignedV1Migration: true,
+        });
+        const migSlot = migratedV1.acquireWriteSlot({
+          sessionId: "user_A",
+          workflowId: "wf_1",
+          taskId: "t_v1",
+          toolName: "pay",
+          method: "POST",
+          url: "https://93.184.216.34/v1",
+          args: { n: 1 },
+        });
+        const upgradedEnv = JSON.parse(fs.readFileSync(fV1, "utf-8"));
+        check(
+          "3.13 Unsigned v1 ledger rejected fail-closed by default and upgraded to signed v2 only on explicit opt-in",
+          deniedSlot.action === "blocked_ledger_unavailable" &&
+            deniedV1.getHealthStatus().state === "integrity_failed" &&
+            migSlot.action === "blocked_uncertain" &&
+            upgradedEnv.schemaVersion === 2 &&
+            typeof upgradedEnv.integrityMac === "string",
+          `denied=${deniedV1.getHealthStatus().state} mig=${migSlot.action} ver=${upgradedEnv.schemaVersion}`
+        );
+      }
+
+      // Mandatory idempotencyContext contract on externalApi write calls (0 outbound writes!)
+      {
+        let bypassHits = 0;
+        const mock = new MockAgent();
+        mock.disableNetConnect();
+        mock.get("https://93.184.216.34").intercept({ path: "/no-ctx", method: "POST" }).reply(() => {
+          bypassHits += 1;
+          return { statusCode: 200, data: "should-never-execute" };
+        });
+        const noCtxRes = await callExternalApi(
+          {
+            url: "https://93.184.216.34/no-ctx",
+            method: "POST",
+            sideEffect: "write",
+            body: { amount: 1 },
+          },
+          undefined,
+          mock
+        );
+        await mock.close();
+        check(
+          "3.14 [T7] Write call missing idempotencyContext is immediately rejected (400 IDEMPOTENCY_CONTEXT_REQUIRED, 0 outbound writes)",
+          noCtxRes.ok === false &&
+            noCtxRes.status === 400 &&
+            noCtxRes.statusText === "IDEMPOTENCY_CONTEXT_REQUIRED" &&
+            bypassHits === 0,
+          `status=${noCtxRes.status} text=${noCtxRes.statusText} hits=${bypassHits}`
+        );
+      }
     }
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });

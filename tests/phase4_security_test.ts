@@ -11,6 +11,7 @@ import {
   resolveSessionSigningKey,
 } from "../server/sessionSecurity.ts";
 import { executeInSandbox } from "../server/tools/sandbox.ts";
+import { ExecutionLedger } from "../server/tools/executionLedger.ts";
 import { resolveAuthorizedAgentTools, runOrchestrator } from "../server/agents/orchestrator.ts";
 import { activeTaskAbortControllers } from "../server/agents/collaborative.ts";
 import { localMemoryRepository } from "../src/services/memoryStore.ts";
@@ -276,6 +277,14 @@ async function runPhase4Tests() {
         url: `https://example.com/post-${status}`,
         method: "POST",
         body: { secretPayload: "abc" },
+        idempotencyContext: {
+          sessionId: "phase4-redir-test",
+          workflowId: "wf-redir",
+          taskId: `post-${status}`,
+          toolName: "post_redirect_test",
+          args: { status },
+          ledger: new ExecutionLedger({ persistPath: null }),
+        },
       },
       undefined,
       mockAgent

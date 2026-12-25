@@ -65,6 +65,7 @@ jobs:
           UNIVERSAL_AI_MOCK_GEMINI: "1"
         run: |
           export SESSION_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
+          export LEDGER_HMAC_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
           npm run start > /tmp/uai-ci-server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true; wait $SERVER_PID 2>/dev/null || true' EXIT

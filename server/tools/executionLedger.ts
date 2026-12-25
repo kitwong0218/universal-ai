@@ -41,7 +41,25 @@ export type LedgerHealthState =
   | "ok"
   | "corrupt"
   | "symlink_rejected"
-  | "persist_failed";
+  | "non_file_rejected"
+  | "persist_failed"
+  | "integrity_failed"
+  | "key_missing";
+
+export interface LedgerHmacEnvelopeV2 {
+  schemaVersion: 2;
+  keyId: string;
+  updatedAt: number;
+  recordCount: number;
+  records: ExecutionLedgerRecord[];
+  integrityMac: string;
+}
+
+export interface LedgerKeyringConfig {
+  activeKeyId: string;
+  activeSecret: string;
+  previousSecrets: Map<string, string>;
+}
 
 export interface SideEffectExecutionTrace {
   toolName: string;
@@ -58,9 +76,137 @@ export const LEDGER_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 export const PENDING_LEASE_TIMEOUT_MS = 15_000; // 15 seconds (exceeds 8s HTTP request timeout)
 export const MAX_LEDGER_ENTRIES = 2000;
 export const MAX_LEDGER_FILE_BYTES = 16 * 1024 * 1024; // 16 MB safety limit
+export const MIN_LEDGER_HMAC_SECRET_LENGTH = 32;
 
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+const VALID_KEY_ID_RE = /^[a-zA-Z0-9._-]{1,48}$/;
+const HEX_SHA256_RE = /^[a-f0-9]{64}$/i;
+
+// Single in-memory dev/test key when NODE_ENV !== "production" and LEDGER_HMAC_SECRET is unset.
+// Never persisted to disk; production strictly fails closed without LEDGER_HMAC_SECRET.
+let devEphemeralLedgerKey: string | null = null;
+let devEphemeralKeyWarned = false;
+let sessionKeyReuseWarned = false;
+
+export function validateLedgerHmacSecret(rawSecret: string): string | null {
+  const secret = rawSecret.trim();
+  if (secret.length < MIN_LEDGER_HMAC_SECRET_LENGTH) {
+    return `LEDGER_HMAC_SECRET 强度不足：当前长度 ${secret.length}，至少需要 ${MIN_LEDGER_HMAC_SECRET_LENGTH} 字符。`;
+  }
+  const uniqueChars = new Set(secret).size;
+  if (uniqueChars < 8) {
+    return `LEDGER_HMAC_SECRET 熵值过低（仅含 ${uniqueChars} 个不同字符），请使用高随机度密钥。`;
+  }
+  return null;
+}
+
+function sanitizeKeyId(raw: string | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  return VALID_KEY_ID_RE.test(trimmed) ? trimmed : "k1";
+}
+
+function parsePreviousSecrets(raw: string | Record<string, string> | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!raw) return map;
+  if (typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) {
+      if (VALID_KEY_ID_RE.test(k) && typeof v === "string" && !validateLedgerHmacSecret(v)) {
+        map.set(k, v.trim());
+      }
+    }
+    return map;
+  }
+  const text = raw.trim();
+  if (!text) return map;
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (VALID_KEY_ID_RE.test(k) && typeof v === "string" && !validateLedgerHmacSecret(v)) {
+            map.set(k, v.trim());
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed optional previous keyring JSON
+    }
+    return map;
+  }
+  // Comma-separated "keyId:secret,keyId2:secret2" or bare secret entries
+  const parts = text.split(",").map((s) => s.trim()).filter(Boolean);
+  for (let i = 0; i < parts.length; i += 1) {
+    const entry = parts[i];
+    const sepIdx = entry.indexOf(":");
+    if (sepIdx > 0) {
+      const id = entry.slice(0, sepIdx).trim();
+      const sec = entry.slice(sepIdx + 1).trim();
+      if (VALID_KEY_ID_RE.test(id) && !validateLedgerHmacSecret(sec)) {
+        map.set(id, sec);
+      }
+    } else if (!validateLedgerHmacSecret(entry)) {
+      map.set(`__legacy_${i}`, entry);
+    }
+  }
+  return map;
+}
+
+export function resolveLedgerKeyring(options?: {
+  hmacSecret?: string | null;
+  hmacKeyId?: string;
+  previousHmacSecrets?: string | Record<string, string>;
+  isProduction?: boolean;
+}): { ok: true; keyring: LedgerKeyringConfig } | { ok: false; error: string } {
+  const isProduction = options?.isProduction ?? process.env.NODE_ENV === "production";
+  const activeKeyId = sanitizeKeyId(options?.hmacKeyId ?? process.env.LEDGER_HMAC_KEY_ID);
+  const previousSecrets = parsePreviousSecrets(
+    options?.previousHmacSecrets ?? process.env.LEDGER_HMAC_PREVIOUS_SECRETS
+  );
+
+  const explicitProvided = options !== undefined && "hmacSecret" in options;
+  const rawSecret = explicitProvided
+    ? (options.hmacSecret ?? "").trim()
+    : (process.env.LEDGER_HMAC_SECRET ?? "").trim();
+
+  if (rawSecret) {
+    const strengthErr = validateLedgerHmacSecret(rawSecret);
+    if (strengthErr) {
+      return { ok: false, error: `LEDGER_KEY_INVALID: ${strengthErr}` };
+    }
+    const sessionSecret = (process.env.SESSION_SECRET ?? "").trim();
+    if (sessionSecret && rawSecret === sessionSecret && !sessionKeyReuseWarned) {
+      sessionKeyReuseWarned = true;
+      console.warn(
+        "[ledger-warning] LEDGER_HMAC_SECRET 与 SESSION_SECRET 相同；生产环境必须使用独立密钥以遵循密钥分离原则。"
+      );
+    }
+    return { ok: true, keyring: { activeKeyId, activeSecret: rawSecret, previousSecrets } };
+  }
+
+  // Strictly fail-closed when production OR caller explicitly passed an empty/null secret
+  if (isProduction || explicitProvided) {
+    return {
+      ok: false,
+      error:
+        "LEDGER_KEY_MISSING: 未配置独立服务端 LEDGER_HMAC_SECRET（生产环境或显式空密钥配置禁止静默回退），已按 fail-closed 阻断写操作。",
+    };
+  }
+
+  if (!devEphemeralLedgerKey) {
+    devEphemeralLedgerKey = crypto.randomBytes(32).toString("hex");
+  }
+  if (!devEphemeralKeyWarned) {
+    devEphemeralKeyWarned = true;
+    console.warn(
+      "[ledger-warning] 非生产环境未设置 LEDGER_HMAC_SECRET，已生成仅限本进程生命周期的随机内存密钥；生产环境必须配置固定高强度 LEDGER_HMAC_SECRET。"
+    );
+  }
+  return {
+    ok: true,
+    keyring: { activeKeyId, activeSecret: devEphemeralLedgerKey, previousSecrets },
+  };
+}
 
 /**
  * Recursively canonicalizes arbitrary JSON-like values with sorted object keys
@@ -140,6 +286,78 @@ export function generateIdempotencyKey(params: {
   return crypto.createHash("sha256").update(canonicalPayload, "utf-8").digest("hex");
 }
 
+export function computeLedgerEnvelopeMac(
+  secret: string,
+  envelope: {
+    schemaVersion: 2;
+    keyId: string;
+    updatedAt: number;
+    recordCount: number;
+    records: unknown[];
+  }
+): string {
+  const canonical = canonicalizeJson({
+    schemaVersion: envelope.schemaVersion,
+    keyId: envelope.keyId,
+    updatedAt: envelope.updatedAt,
+    recordCount: envelope.recordCount,
+    records: envelope.records,
+  });
+  return crypto.createHmac("sha256", secret).update(canonical, "utf-8").digest("hex");
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!HEX_SHA256_RE.test(a) || !HEX_SHA256_RE.test(b)) return false;
+  const bufA = Buffer.from(a.toLowerCase(), "hex");
+  const bufB = Buffer.from(b.toLowerCase(), "hex");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function verifyLedgerEnvelopeMac(
+  keyring: LedgerKeyringConfig,
+  envelope: {
+    schemaVersion: 2;
+    keyId: string;
+    updatedAt: number;
+    recordCount: number;
+    records: unknown[];
+    integrityMac: string;
+  }
+): { valid: boolean; rotatedFromPrevious: boolean; matchedKeyId?: string } {
+  if (!HEX_SHA256_RE.test(envelope.integrityMac)) {
+    return { valid: false, rotatedFromPrevious: false };
+  }
+
+  // Primary active key check (preferred when keyId matches)
+  if (envelope.keyId === keyring.activeKeyId) {
+    const expected = computeLedgerEnvelopeMac(keyring.activeSecret, envelope);
+    if (timingSafeHexEqual(expected, envelope.integrityMac)) {
+      return { valid: true, rotatedFromPrevious: false, matchedKeyId: keyring.activeKeyId };
+    }
+  }
+
+  // Check matching previous keyId first for zero-downtime key rotation
+  const prevMatch = keyring.previousSecrets.get(envelope.keyId);
+  if (prevMatch) {
+    const expected = computeLedgerEnvelopeMac(prevMatch, envelope);
+    if (timingSafeHexEqual(expected, envelope.integrityMac)) {
+      return { valid: true, rotatedFromPrevious: true, matchedKeyId: envelope.keyId };
+    }
+  }
+
+  // Fallback check against legacy bare previous secrets (no explicit keyId)
+  for (const [prevId, prevSecret] of keyring.previousSecrets.entries()) {
+    if (!prevId.startsWith("__legacy_")) continue;
+    const expected = computeLedgerEnvelopeMac(prevSecret, envelope);
+    if (timingSafeHexEqual(expected, envelope.integrityMac)) {
+      return { valid: true, rotatedFromPrevious: true, matchedKeyId: prevId };
+    }
+  }
+
+  return { valid: false, rotatedFromPrevious: false };
+}
+
 const VALID_LEDGER_STATUSES = new Set<LedgerStatus>([
   "pending",
   "succeeded",
@@ -161,6 +379,14 @@ export class ExecutionLedger {
   private readonly cleanupTimer: NodeJS.Timeout;
   private readonly fixedPersistPath: string | null | undefined;
   private readonly useEnvDataDir: boolean;
+  private readonly keyringOptions?: {
+    hmacSecret?: string | null;
+    hmacKeyId?: string;
+    previousHmacSecrets?: string | Record<string, string>;
+    isProduction?: boolean;
+  };
+  private readonly allowUnsignedV1Migration?: boolean;
+  private activeKeyId = "k1";
   private loadedForPath = "";
   private healthState: LedgerHealthState = "ok";
   private healthError: string | undefined;
@@ -171,12 +397,34 @@ export class ExecutionLedger {
     maxEntries?: number;
     persistPath?: string | null;
     useEnvDataDir?: boolean;
+    hmacSecret?: string | null;
+    hmacKeyId?: string;
+    previousHmacSecrets?: string | Record<string, string>;
+    isProduction?: boolean;
+    allowUnsignedV1Migration?: boolean;
   }) {
     this.ttlMs = options?.ttlMs ?? LEDGER_TTL_MS;
     this.pendingTimeoutMs = options?.pendingTimeoutMs ?? PENDING_LEASE_TIMEOUT_MS;
     this.maxEntries = options?.maxEntries ?? MAX_LEDGER_ENTRIES;
     this.fixedPersistPath = options?.persistPath;
     this.useEnvDataDir = Boolean(options?.useEnvDataDir);
+    if (
+      options &&
+      ("hmacSecret" in options ||
+        "hmacKeyId" in options ||
+        "previousHmacSecrets" in options ||
+        "isProduction" in options)
+    ) {
+      this.keyringOptions = {
+        ...("hmacSecret" in options ? { hmacSecret: options.hmacSecret } : {}),
+        ...(options.hmacKeyId !== undefined ? { hmacKeyId: options.hmacKeyId } : {}),
+        ...(options.previousHmacSecrets !== undefined
+          ? { previousHmacSecrets: options.previousHmacSecrets }
+          : {}),
+        ...(options.isProduction !== undefined ? { isProduction: options.isProduction } : {}),
+      };
+    }
+    this.allowUnsignedV1Migration = options?.allowUnsignedV1Migration;
 
     this.cleanupTimer = setInterval(() => {
       try {
@@ -188,10 +436,18 @@ export class ExecutionLedger {
     this.cleanupTimer.unref?.();
   }
 
-  getHealthStatus(): { healthy: boolean; state: LedgerHealthState; error?: string } {
+  getHealthStatus(): {
+    healthy: boolean;
+    state: LedgerHealthState;
+    schemaVersion: 2;
+    keyId: string;
+    error?: string;
+  } {
     return {
       healthy: this.healthState === "ok",
       state: this.healthState,
+      schemaVersion: 2,
+      keyId: this.activeKeyId,
       ...(this.healthError ? { error: this.healthError } : {}),
     };
   }
@@ -207,6 +463,24 @@ export class ExecutionLedger {
     this.healthError = message;
   }
 
+  private getKeyringOrSetUnhealthy(): LedgerKeyringConfig | null {
+    const resolved = resolveLedgerKeyring(this.keyringOptions);
+    if (!resolved.ok) {
+      this.setUnhealthy("key_missing", resolved.error);
+      return null;
+    }
+    this.activeKeyId = resolved.keyring.activeKeyId;
+    return resolved.keyring;
+  }
+
+  /**
+   * Loads and cryptographically verifies the persisted execution ledger envelope (schemaVersion 2).
+   *
+   * Security note:
+   * - HMAC-SHA256 protects against local record/field tampering, fake keys, and record truncation.
+   * - It does NOT prevent whole-file rollback to an older validly-signed snapshot, nor does it provide
+   *   multi-instance distributed locking. Use PostgreSQL/Redis with monotonic constraints for multi-instance prod.
+   */
   private ensureLoaded(nowMs = Date.now()): void {
     const filePath = this.getPersistPath();
     if (!filePath) return;
@@ -215,6 +489,9 @@ export class ExecutionLedger {
     this.records.clear();
     this.healthState = "ok";
     this.healthError = undefined;
+
+    const keyring = this.getKeyringOrSetUnhealthy();
+    if (!keyring) return;
 
     let st: fs.Stats;
     try {
@@ -228,10 +505,18 @@ export class ExecutionLedger {
       return;
     }
 
-    if (st.isSymbolicLink() || !st.isFile()) {
+    if (st.isSymbolicLink()) {
       this.setUnhealthy(
         "symlink_rejected",
-        "LEDGER_SYMLINK_REJECTED: 检测到幂等账本路径为符号链接或非普通文件，已按 fail-closed 拒绝加载并阻断写操作。"
+        "LEDGER_SYMLINK_REJECTED: 检测到幂等账本路径为符号链接，已按 fail-closed 拒绝加载并阻断写操作。"
+      );
+      return;
+    }
+
+    if (!st.isFile()) {
+      this.setUnhealthy(
+        "non_file_rejected",
+        "LEDGER_NON_FILE_REJECTED: 检测到幂等账本路径非普通文件（如目录或管道），已按 fail-closed 拒绝加载并阻断写操作。"
       );
       return;
     }
@@ -257,17 +542,82 @@ export class ExecutionLedger {
     }
 
     let list: unknown[];
-    if (Array.isArray(parsed)) {
-      list = parsed;
-    } else if (
+    let needsResign = false;
+    const allowV1Migration =
+      this.allowUnsignedV1Migration ?? process.env.LEDGER_ALLOW_UNSIGNED_V1_MIGRATION === "1";
+
+    if (
       parsed !== null &&
       typeof parsed === "object" &&
       !Array.isArray(parsed) &&
-      Array.isArray((parsed as { records?: unknown[] }).records) &&
-      ((parsed as { schemaVersion?: unknown }).schemaVersion === undefined ||
-        (parsed as { schemaVersion?: unknown }).schemaVersion === 1)
+      (parsed as { schemaVersion?: unknown }).schemaVersion === 2
     ) {
-      list = (parsed as { records: unknown[] }).records;
+      const env = parsed as Record<string, unknown>;
+      const keyId = typeof env.keyId === "string" ? env.keyId.trim() : "";
+      const updatedAt = Number(env.updatedAt);
+      const recordCount = Number(env.recordCount);
+      const integrityMac = typeof env.integrityMac === "string" ? env.integrityMac.trim() : "";
+      const rawRecords = env.records;
+
+      if (
+        !VALID_KEY_ID_RE.test(keyId) ||
+        !Number.isFinite(updatedAt) ||
+        !Number.isInteger(recordCount) ||
+        recordCount < 0 ||
+        !Array.isArray(rawRecords) ||
+        recordCount !== rawRecords.length ||
+        !HEX_SHA256_RE.test(integrityMac)
+      ) {
+        this.setUnhealthy(
+          "integrity_failed",
+          "LEDGER_INTEGRITY_FAILED: v2 账本信封结构或记录计数校验失败（疑似篡改或截断），已按 fail-closed 阻断写操作。"
+        );
+        return;
+      }
+
+      const verified = verifyLedgerEnvelopeMac(keyring, {
+        schemaVersion: 2,
+        keyId,
+        updatedAt,
+        recordCount,
+        records: rawRecords,
+        integrityMac,
+      });
+      if (!verified.valid) {
+        this.setUnhealthy(
+          "integrity_failed",
+          `LEDGER_INTEGRITY_FAILED: 幂等账本 HMAC-SHA256 完整性验签失败（keyId=${keyId}，可能已被篡改或密钥不匹配），已按 fail-closed 阻断写操作。`
+        );
+        return;
+      }
+      if (verified.rotatedFromPrevious) {
+        needsResign = true;
+        console.info(
+          `[ledger-rotation] 已通过旧密钥 (${verified.matchedKeyId}) 验证账本完整性，将使用当前密钥 (${keyring.activeKeyId}) 重新签名升级。`
+        );
+      }
+      list = rawRecords;
+    } else if (
+      Array.isArray(parsed) ||
+      (parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Array.isArray((parsed as { records?: unknown[] }).records) &&
+        ((parsed as { schemaVersion?: unknown }).schemaVersion === undefined ||
+          (parsed as { schemaVersion?: unknown }).schemaVersion === 1))
+    ) {
+      if (!allowV1Migration) {
+        this.setUnhealthy(
+          "integrity_failed",
+          "LEDGER_UNSIGNED_V1_REJECTED: 检测到未签名的旧版 v1 幂等账本，默认拒绝静默信任；请先完成人工核对并显式设置 LEDGER_ALLOW_UNSIGNED_V1_MIGRATION=1 进行一次性迁移签发 v2。"
+        );
+        return;
+      }
+      list = Array.isArray(parsed) ? parsed : (parsed as { records: unknown[] }).records;
+      needsResign = true;
+      console.warn(
+        "[ledger-migration] LEDGER_ALLOW_UNSIGNED_V1_MIGRATION=1 已启用：正在将校验通过的旧版 v1 账本迁移为 HMAC-SHA256 签名的 schemaVersion 2。完成后请立即关闭该环境变量。"
+      );
     } else {
       this.setUnhealthy(
         "corrupt",
@@ -376,7 +726,7 @@ export class ExecutionLedger {
       });
     }
 
-    if (recoveredOnLoad) {
+    if (recoveredOnLoad || needsResign) {
       this.persistOrThrow();
     }
   }
@@ -384,6 +734,11 @@ export class ExecutionLedger {
   private persistOrThrow(): void {
     const filePath = this.getPersistPath();
     if (!filePath) return;
+
+    const keyring = this.getKeyringOrSetUnhealthy();
+    if (!keyring) {
+      throw new Error(this.healthError || "LEDGER_KEY_MISSING");
+    }
 
     let tmpPath = "";
     let fd: number | null = null;
@@ -393,10 +748,17 @@ export class ExecutionLedger {
 
       try {
         const existingSt = fs.lstatSync(filePath);
-        if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
+        if (existingSt.isSymbolicLink()) {
           this.setUnhealthy(
             "symlink_rejected",
-            "LEDGER_SYMLINK_REJECTED: 持久化目标为符号链接或非普通文件，已拒绝写入。"
+            "LEDGER_SYMLINK_REJECTED: 持久化目标为符号链接，已拒绝写入。"
+          );
+          throw new Error(this.healthError);
+        }
+        if (!existingSt.isFile()) {
+          this.setUnhealthy(
+            "non_file_rejected",
+            "LEDGER_NON_FILE_REJECTED: 持久化目标非普通文件（如目录或管道），已拒绝写入。"
           );
           throw new Error(this.healthError);
         }
@@ -406,10 +768,18 @@ export class ExecutionLedger {
         }
       }
 
-      const payload = {
-        schemaVersion: 1,
+      const recordsArray = Array.from(this.records.values());
+      const envelopeBase = {
+        schemaVersion: 2 as const,
+        keyId: keyring.activeKeyId,
         updatedAt: Date.now(),
-        records: Array.from(this.records.values()),
+        recordCount: recordsArray.length,
+        records: recordsArray,
+      };
+      const integrityMac = computeLedgerEnvelopeMac(keyring.activeSecret, envelopeBase);
+      const payload: LedgerHmacEnvelopeV2 = {
+        ...envelopeBase,
+        integrityMac,
       };
       const serialized = JSON.stringify(payload, null, 2);
       tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
@@ -688,37 +1058,55 @@ export class ExecutionLedger {
     this.ensureLoaded(nowMs);
     const rec = this.records.get(idempotencyKey);
     if (!rec) return;
+    const prev: ExecutionLedgerRecord = { ...rec };
     rec.status = "succeeded";
     rec.cachedResult = { ...result, idempotencyKey, ledgerStatus: "succeeded" };
     rec.pendingLeaseExpiresAt = undefined;
     rec.lastError = undefined;
     rec.updatedAt = nowMs;
     rec.expiresAt = nowMs + this.ttlMs;
-    this.persistOrThrow();
+    try {
+      this.persistOrThrow();
+    } catch (err) {
+      this.records.set(idempotencyKey, prev);
+      throw err;
+    }
   }
 
   markFailed(idempotencyKey: string, errorMessage: string, nowMs = Date.now()): void {
     this.ensureLoaded(nowMs);
     const rec = this.records.get(idempotencyKey);
     if (!rec) return;
+    const prev: ExecutionLedgerRecord = { ...rec };
     rec.status = "failed";
     rec.pendingLeaseExpiresAt = undefined;
     rec.lastError = errorMessage;
     rec.updatedAt = nowMs;
     rec.expiresAt = nowMs + this.ttlMs;
-    this.persistOrThrow();
+    try {
+      this.persistOrThrow();
+    } catch (err) {
+      this.records.set(idempotencyKey, prev);
+      throw err;
+    }
   }
 
   markUncertain(idempotencyKey: string, errorMessage: string, nowMs = Date.now()): void {
     this.ensureLoaded(nowMs);
     const rec = this.records.get(idempotencyKey);
     if (!rec) return;
+    const prev: ExecutionLedgerRecord = { ...rec };
     rec.status = "uncertain_side_effect";
     rec.pendingLeaseExpiresAt = undefined;
     rec.lastError = errorMessage;
     rec.updatedAt = nowMs;
     rec.expiresAt = nowMs + this.ttlMs;
-    this.persistOrThrow();
+    try {
+      this.persistOrThrow();
+    } catch (err) {
+      this.records.set(idempotencyKey, prev);
+      throw err;
+    }
   }
 }
 
