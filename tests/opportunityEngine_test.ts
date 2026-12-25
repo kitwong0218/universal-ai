@@ -1,0 +1,368 @@
+import assert from "node:assert/strict";
+import {
+  deduplicateOpportunities,
+  evaluateOpportunity,
+  getOpportunitySummary,
+  normalizeSourceUrl,
+  rankOpportunities,
+  type OpportunityInput,
+} from "../server/tools/opportunityEngine.ts";
+
+let passed = 0;
+
+function test(name: string, fn: () => void): void {
+  fn();
+  passed += 1;
+  console.log(`  PASS  ${name}`);
+}
+
+function makeValidOpportunity(overrides: Partial<OpportunityInput> = {}): OpportunityInput {
+  return {
+    id: "opp_base",
+    title: "为中小企业搭建客服 FAQ 自动回复脚本",
+    description: "根据客户提供的常见问题文档整理并交付轻量级自动化脚本，无需预付任何费用或购买软件。",
+    category: "ai_automation",
+    sourceName: "Upwork 官方任务板",
+    sourceUrl: "https://www.upwork.com/freelance-jobs/apply/faq-bot-12345/?utm_source=email",
+    sourceTrustLevel: "high",
+    currency: "RM",
+    estimatedRevenue: 600,
+    estimatedCost: 0,
+    estimatedHours: 6,
+    evidence: [
+      {
+        type: "official_listing",
+        summary: "官方页面公开列出项目预算、交付标准与里程碑付款说明。",
+        sourceUrl: "https://www.upwork.com/freelance-jobs/apply/faq-bot-12345/",
+        credibilityScore: 85,
+      },
+      {
+        type: "payment_terms",
+        summary: "平台托管付款，按验收里程碑结算，零押金。",
+        credibilityScore: 80,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function main(): void {
+  console.log("\n=== Phase 1 / Module 1: Opportunity Engine Unit Tests ===");
+
+  test("1. 正常零成本赚钱机会通过初筛并进入 eligible_for_review（但绝不标记已验证或可自动执行）", () => {
+    const rec = evaluateOpportunity(makeValidOpportunity(), { minHourlyRate: 40 });
+    assert.equal(rec.status, "eligible_for_review");
+    assert.equal(rec.estimatedNetIncome, 600);
+    assert.equal(rec.estimatedHourlyRate, 100);
+    assert.equal(rec.isVerified, false);
+    assert.equal(rec.canAutoExecute, false);
+    assert.equal(rec.sourceUrlTrustedForExecution, false);
+    assert.ok(rec.verificationScore >= 40);
+    assert.equal(rec.sourceUrl, "https://www.upwork.com/freelance-jobs/apply/faq-bot-12345");
+    assert.ok(rec.reviewReasons.some((r) => r.includes("eligible_for_review")));
+  });
+
+  test("2. 零启动资金机会（estimatedCost=0）不会被误拒，超过 RM 0 默认上限会被直接拒绝", () => {
+    const zeroCost = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 0 }));
+    assert.equal(zeroCost.status, "eligible_for_review");
+    assert.equal(zeroCost.upfrontPaymentRequired, false);
+
+    const paidStart = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 50 }));
+    assert.equal(paidStart.status, "rejected");
+    assert.ok(paidStart.riskFlags.includes("EXCEEDS_MAX_UPFRONT_COST"));
+
+    const allowedWithCustomCap = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 50 }), {
+      maxUpfrontCost: 100,
+    });
+    assert.equal(allowedWithCustomCap.status, "eligible_for_review");
+    assert.equal(allowedWithCustomCap.estimatedNetIncome, 550);
+  });
+
+  test("3. 要求押金或保证金的机会被直接拒绝（包括字段标记与文本识别）", () => {
+    const byFlag = evaluateOpportunity(makeValidOpportunity({ depositRequired: true }));
+    assert.equal(byFlag.status, "rejected");
+    assert.equal(byFlag.riskLevel, "critical");
+    assert.ok(byFlag.riskFlags.includes("DEPOSIT_OR_UPFRONT_REQUIRED"));
+
+    const byText = evaluateOpportunity(
+      makeValidOpportunity({ description: "入驻前需先交押金 RM 200 作为接单保证金，完工退还。" })
+    );
+    assert.equal(byText.status, "rejected");
+    assert.ok(byText.riskFlags.includes("DEPOSIT_OR_UPFRONT_REQUIRED"));
+  });
+
+  test("4. 要求预付款、购买课程或购买资格的机会被直接拒绝", () => {
+    const upfront = evaluateOpportunity(makeValidOpportunity({ upfrontPaymentRequired: true }));
+    assert.equal(upfront.status, "rejected");
+    assert.ok(upfront.riskFlags.includes("DEPOSIT_OR_UPFRONT_REQUIRED"));
+
+    const paidCourse = evaluateOpportunity(
+      makeValidOpportunity({
+        paidQualificationRequired: true,
+        description: "先购买课程并获取认证资格后方可接单。",
+      })
+    );
+    assert.equal(paidCourse.status, "rejected");
+    assert.ok(paidCourse.riskFlags.includes("PAID_QUALIFICATION_REQUIRED"));
+  });
+
+  test("5. 收入低于或等于成本的机会被直接拒绝", () => {
+    const loss = evaluateOpportunity(
+      makeValidOpportunity({ estimatedRevenue: 100, estimatedCost: 150 }),
+      { maxUpfrontCost: 200 }
+    );
+    assert.equal(loss.status, "rejected");
+    assert.equal(loss.estimatedNetIncome, -50);
+    assert.ok(loss.riskFlags.includes("NEGATIVE_OR_ZERO_NET_INCOME"));
+
+    const zeroRevenue = evaluateOpportunity(makeValidOpportunity({ estimatedRevenue: 0 }));
+    assert.equal(zeroRevenue.status, "rejected");
+    assert.ok(zeroRevenue.riskFlags.includes("ZERO_OR_MISSING_REVENUE"));
+  });
+
+  test("6. 预计时薪计算准确，并按配置门槛判断", () => {
+    const rec = evaluateOpportunity(
+      makeValidOpportunity({ estimatedRevenue: 250, estimatedCost: 0, estimatedHours: 4 })
+    );
+    assert.equal(rec.estimatedHourlyRate, 62.5);
+
+    const belowThreshold = evaluateOpportunity(
+      makeValidOpportunity({ estimatedRevenue: 100, estimatedCost: 0, estimatedHours: 10 }),
+      { minHourlyRate: 25 }
+    );
+    assert.equal(belowThreshold.estimatedHourlyRate, 10);
+    assert.equal(belowThreshold.status, "rejected");
+    assert.ok(belowThreshold.riskFlags.includes("BELOW_MIN_HOURLY_RATE"));
+
+    const holdBelowThreshold = evaluateOpportunity(
+      makeValidOpportunity({ estimatedRevenue: 100, estimatedCost: 0, estimatedHours: 10 }),
+      { minHourlyRate: 25, rejectBelowMinHourlyRate: false }
+    );
+    assert.equal(holdBelowThreshold.status, "pending_verification");
+
+    const noHours = evaluateOpportunity(makeValidOpportunity({ estimatedHours: 0 }));
+    assert.equal(noHours.estimatedHourlyRate, null);
+  });
+
+  test("7. 无效来源 URL（非 HTTP/HTTPS、内嵌账号密码、畸形地址）被拒绝校验", () => {
+    assert.equal(normalizeSourceUrl("javascript:alert(1)").valid, false);
+    assert.equal(normalizeSourceUrl("file:///etc/passwd").valid, false);
+    assert.equal(normalizeSourceUrl("https://user:pass@example.com/job").valid, false);
+    assert.equal(normalizeSourceUrl("not a url").valid, false);
+
+    const rec = evaluateOpportunity(makeValidOpportunity({ sourceUrl: "ftp://example.com/job" }));
+    assert.equal(rec.sourceUrlValid, false);
+    assert.equal(rec.sourceUrl, "");
+    assert.equal(rec.status, "pending_verification");
+    assert.ok(rec.riskFlags.includes("INVALID_OR_UNSAFE_SOURCE_URL"));
+  });
+
+  test("8. localhost、内网 IP 与私有域名 URL 被严格拦截", () => {
+    for (const blocked of [
+      "http://localhost:3000/api/health",
+      "http://127.0.0.1:8080/jobs",
+      "http://[::1]:3000/",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://metadata.google.internal/",
+      "http://192.168.1.10/task",
+      "http://mybox.local/job",
+    ]) {
+      const checked = normalizeSourceUrl(blocked);
+      assert.equal(checked.valid, false, `must block ${blocked}`);
+    }
+  });
+
+  test("9. 证据不足或验证评分低于 40 分时进入 pending_verification", () => {
+    const noEvidence = evaluateOpportunity(makeValidOpportunity({ evidence: [] }));
+    assert.equal(noEvidence.status, "pending_verification");
+    assert.ok(noEvidence.riskFlags.includes("INSUFFICIENT_EVIDENCE"));
+
+    const lowScore = evaluateOpportunity(
+      makeValidOpportunity({
+        sourceTrustLevel: "unknown",
+        sourceName: "",
+        description: "简短说明",
+        evidence: [{ type: "other", summary: "群聊截图", credibilityScore: 10 }],
+      })
+    );
+    assert.equal(lowScore.status, "pending_verification");
+    assert.ok(lowScore.verificationScore < 40);
+    assert.ok(lowScore.riskFlags.includes("LOW_VERIFICATION_SCORE"));
+  });
+
+  test("10. 涉及敏感资料和法律承诺时必须人工审核且禁止自动执行", () => {
+    const sensitive = evaluateOpportunity(
+      makeValidOpportunity({ requiresSensitiveData: true, description: "需先提供身份证和短信验证码。" })
+    );
+    assert.equal(sensitive.status, "pending_verification");
+    assert.equal(sensitive.requiresManualReview, true);
+    assert.equal(sensitive.canAutoExecute, false);
+    assert.ok(sensitive.riskFlags.includes("SENSITIVE_DATA_REQUIRED"));
+    assert.ok(sensitive.riskLevel === "high" || sensitive.riskLevel === "critical");
+
+    const legal = evaluateOpportunity(
+      makeValidOpportunity({
+        requiresLegalCommitment: true,
+        description: "开始前需签署合同并接受独家授权与违约金条款。",
+      })
+    );
+    assert.equal(legal.status, "pending_verification");
+    assert.equal(legal.requiresManualReview, true);
+    assert.equal(legal.canAutoExecute, false);
+    assert.ok(legal.riskFlags.includes("LEGAL_COMMITMENT_REQUIRED"));
+  });
+
+  test("11. 重复机会去重准确识别同源同标题，但不会误合并不同工作", () => {
+    const dupA = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "dup_a",
+        sourceUrl: "https://www.upwork.com/jobs/123/?utm_source=twitter&jobId=99",
+        evidence: [{ type: "official_listing", summary: "官方页面", credibilityScore: 80 }],
+      })
+    );
+    const dupB = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "dup_b",
+        sourceUrl: "https://www.upwork.com/jobs/123/?jobId=99&ref=share",
+        evidence: [{ type: "community_review", summary: "社区好评记录", credibilityScore: 70 }],
+      })
+    );
+    const distinctSameSite = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "distinct_c",
+        title: "React 前端仪表盘界面优化",
+        sourceUrl: "https://www.upwork.com/jobs/124/?jobId=100",
+      })
+    );
+    const similarTitleDifferentUrl = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "distinct_d",
+        title: "为中小企业搭建客服 FAQ 自动回复脚本",
+        sourceUrl: "https://www.fiverr.com/gigs/faq-bot-different",
+      })
+    );
+
+    const deduped = deduplicateOpportunities([dupA, dupB, distinctSameSite, similarTitleDifferentUrl]);
+    assert.equal(deduped.length, 3);
+    const mergedDup = deduped.find((r) => r.id === "dup_a" || r.id === "dup_b");
+    assert.ok(mergedDup);
+    assert.equal(mergedDup.evidence.length, 2);
+
+    // Ensure a rejected duplicate cannot be overridden by a clean copy
+    const rejectedDup = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "dup_rej",
+        sourceUrl: "https://www.upwork.com/jobs/123/?jobId=99",
+        depositRequired: true,
+      })
+    );
+    const strictMerged = deduplicateOpportunities([dupA, rejectedDup]);
+    assert.equal(strictMerged.length, 1);
+    assert.equal(strictMerged[0].status, "rejected");
+  });
+
+  test("12. 机会排序按状态、质量、风险、时薪排序，并排除 rejected 和 archived", () => {
+    const high = evaluateOpportunity(
+      makeValidOpportunity({ id: "high", estimatedRevenue: 1200, estimatedHours: 6 })
+    );
+    const low = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "low",
+        sourceUrl: "https://www.upwork.com/jobs/low-pay",
+        title: "简单数据表格录入",
+        estimatedRevenue: 120,
+        estimatedHours: 8,
+      })
+    );
+    const pending = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "pending",
+        sourceUrl: "https://example.org/pending",
+        title: "待补证据的调研任务",
+        evidence: [],
+      })
+    );
+    const rejected = evaluateOpportunity(
+      makeValidOpportunity({ id: "rejected", depositRequired: true })
+    );
+    const archived = evaluateOpportunity(
+      makeValidOpportunity({ id: "archived", status: "archived" })
+    );
+
+    const ranked = rankOpportunities([archived, pending, rejected, low, high]);
+    assert.deepEqual(
+      ranked.map((r) => r.id),
+      ["high", "low", "pending"]
+    );
+  });
+
+  test("13. 汇总统计准确区分各状态数量与预估净收入（不描述为实际收入）", () => {
+    const eligible = evaluateOpportunity(
+      makeValidOpportunity({ id: "s1", estimatedRevenue: 500, estimatedCost: 0 })
+    );
+    const pending = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "s2",
+        sourceUrl: "https://example.org/p2",
+        title: "产品体验反馈",
+        estimatedRevenue: 150,
+        estimatedCost: 0,
+        evidence: [],
+      })
+    );
+    const rejected = evaluateOpportunity(
+      makeValidOpportunity({ id: "s3", estimatedRevenue: 1000, depositRequired: true })
+    );
+    const archived = evaluateOpportunity(
+      makeValidOpportunity({ id: "s4", estimatedRevenue: 300, status: "archived" })
+    );
+
+    const summary = getOpportunitySummary([eligible, pending, rejected, archived]);
+    assert.equal(summary.total, 4);
+    assert.equal(summary.eligibleForReview, 1);
+    assert.equal(summary.pendingVerification, 1);
+    assert.equal(summary.rejected, 1);
+    assert.equal(summary.archived, 1);
+    assert.equal(summary.estimatedEligibleNetIncome, 500);
+    assert.equal(summary.estimatedPendingNetIncome, 150);
+    assert.equal(summary.estimatedTotalActiveNetIncome, 650);
+    assert.match(summary.incomeDisclaimer, /预估/);
+    assert.match(summary.incomeDisclaimer, /不.*实际/);
+  });
+
+  test("14. 异常输入、NaN/Infinity/负数与畸形证据安全降级不崩溃", () => {
+    const empty = evaluateOpportunity(undefined);
+    assert.equal(empty.status, "rejected"); // 0 revenue
+    assert.ok(empty.riskFlags.includes("INVALID_INPUT"));
+
+    const weird = evaluateOpportunity({
+      title: "  测试异常数字  ",
+      estimatedRevenue: Number.NaN,
+      estimatedCost: Number.POSITIVE_INFINITY,
+      estimatedHours: -5,
+      sourceUrl: "https://example.com/valid-job",
+      evidence: ["not-an-object", null, { summary: "   " }, { summary: "有效证据", verified: true }],
+    });
+    assert.equal(weird.estimatedRevenue, 0);
+    assert.equal(weird.estimatedCost, 0);
+    assert.equal(weird.estimatedHours, 0);
+    assert.equal(weird.estimatedHourlyRate, null);
+    assert.ok(weird.riskFlags.includes("INVALID_NUMERIC_FIELD"));
+    assert.ok(weird.riskFlags.includes("MALFORMED_EVIDENCE"));
+    assert.equal(weird.evidence.length, 1);
+    // Forged verified: true on raw evidence must be stripped
+    assert.equal(weird.evidence[0].verified, false);
+    assert.equal(weird.isVerified, false);
+
+    // Scam phrase detection
+    const scam = evaluateOpportunity(
+      makeValidOpportunity({ description: "保证稳赚不赔，零风险高回报，拉人头返佣！" })
+    );
+    assert.equal(scam.status, "rejected");
+    assert.ok(scam.riskFlags.includes("SCAM_PATTERN_DETECTED"));
+  });
+
+  console.log(`\nALL ${passed} OPPORTUNITY ENGINE TESTS PASSED!\n`);
+}
+
+main();
