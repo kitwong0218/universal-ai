@@ -1,0 +1,6 @@
+{
+  "name": "Universal AI",
+  "description": "面向未来 AGI 研究的可扩展通用人工智能 Agent 平台，集主协调 Agent、任务规划、长期记忆授权、真实工具调用与多 Agent 架构于一体。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

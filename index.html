@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Universal AI — 通用人工智能 Agent 平台</title>
+    <meta name="description" content="面向未来 AGI 研究的可扩展通用人工智能 Agent 平台，集主协调 Agent、任务规划、长期记忆授权、真实工具调用与多 Agent 架构于一体。" />
+    <meta property="og:title" content="Universal AI — 通用人工智能 Agent 平台" />
+    <meta property="og:description" content="面向未来 AGI 研究的可扩展通用人工智能 Agent 平台，集主协调 Agent、任务规划、长期记忆授权、真实工具调用与多 Agent 架构于一体。" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("universal_ai_theme_v1");
+          var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var theme = saved === "light" || saved === "dark" ? saved : (prefersDark ? "dark" : "dark");
+          if (theme === "dark") document.documentElement.classList.add("dark");
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-white dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

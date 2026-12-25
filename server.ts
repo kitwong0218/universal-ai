@@ -1,0 +1,798 @@
+import "dotenv/config";
+import crypto from "node:crypto";
+import express from "express";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_MODEL, FREE_MODELS, formatGeminiError, isAbortLikeError, isGeminiConfigured } from "./server/gemini.ts";
+import { DEFAULT_FALLBACK_ORDER, getModelCatalog } from "./server/llmProvider.ts";
+import { getPublicAgentRegistry } from "./server/agents/registry.ts";
+import { executeConfirmedStewardAction, runOrchestrator } from "./server/agents/orchestrator.ts";
+import { decomposeTaskGoal, executePlanStep } from "./server/agents/planner.ts";
+import {
+  WorkflowSecurityError,
+  decomposeCollaborativeTasks,
+  executeSubAgentTask,
+  evaluateDynamicReplanning,
+  verifyCrossAgentConsistency,
+  cancelActiveTask,
+  cancelAllTasks,
+  cancelAllActiveTasksOnShutdown,
+  checkDagCycles,
+  verifyWorkflowOwner,
+} from "./server/agents/collaborative.ts";
+import {
+  configureSandboxShutdownHooks,
+  executeInSandbox,
+  isSandboxShuttingDown,
+  shutdownAllSandboxes,
+} from "./server/tools/sandbox.ts";
+import { callExternalApi } from "./server/tools/externalApi.ts";
+import { resolveExternalToolPolicy } from "./server/tools/definitions.ts";
+import { sanitizeString } from "./server/security.ts";
+import {
+  LocalStorageSecurityError,
+  deleteStoredSession,
+  getStoredSession,
+  listStoredExternalTools,
+  listStoredMemories,
+  listStoredSessions,
+  renameStoredSession,
+  saveStoredExternalTools,
+  saveStoredMemories,
+  saveStoredSession,
+} from "./server/storage/localStore.ts";
+import { cleanupOldLogs, getHostHealthMetrics, writeAppLog } from "./server/logger.ts";
+import { cleanupOldInboxFiles } from "./server/tools/workspaceFiles.ts";
+import { setSecurityAlertPushHandler } from "./server/securityAlert.ts";
+import {
+  listBackups,
+  startDailyBackupScheduler,
+  stopDailyBackupScheduler,
+} from "./server/backupManager.ts";
+import {
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
+  apiCsrfAndCorsMiddleware,
+  createSessionManager,
+  isTrustedHttpsRequest,
+  resolveSessionSigningKey,
+  resolveTrustProxyConfig,
+} from "./server/sessionSecurity.ts";
+import {
+  isWhatsAppConnected,
+  sendWhatsAppOwnerText,
+  startWhatsAppBot,
+  stopWhatsAppBot,
+} from "./server/whatsappBot.ts";
+import {
+  listPendingConfirmations,
+  resolvePendingConfirmation,
+  setConfirmationExecutor,
+} from "./server/tools/confirmationLock.ts";
+import { getUsageSnapshot } from "./server/tools/usageQuota.ts";
+import {
+  getSchedulerCount,
+  listScheduledTasks,
+  setSchedulerPushHandler,
+  setSchedulerTaskRunner,
+  startScheduler,
+  stopScheduler,
+} from "./server/tools/scheduler.ts";
+import { listLessons, listSkillPlaybooks } from "./server/evolution.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST?.trim() || "127.0.0.1";
+const isProduction = process.env.NODE_ENV === "production";
+
+const SESSION_SIGNING_KEY = resolveSessionSigningKey({ isProduction });
+const sessionManager = createSessionManager(SESSION_SIGNING_KEY);
+
+interface RequestWithTrustedSession extends express.Request {
+  trustedSessionId?: string;
+}
+
+function sessionMiddleware(
+  req: RequestWithTrustedSession,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const verified = sessionManager.parseAndVerifyCookieHeader(req.headers.cookie);
+  let sessionId = verified?.sessionId;
+  if (!sessionId) {
+    sessionId = crypto.randomUUID();
+    const signedToken = sessionManager.signSessionToken(sessionId);
+    const isHttps = isTrustedHttpsRequest(req);
+    const cookieAttrs = [
+      `${SESSION_COOKIE_NAME}=${signedToken}`,
+      "Path=/",
+      "HttpOnly",
+      isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax",
+      `Max-Age=${SESSION_TTL_SECONDS}`,
+    ].join("; ");
+    res.setHeader("Set-Cookie", cookieAttrs);
+  }
+  req.trustedSessionId = sessionId;
+  next();
+}
+
+function attachRequestAbortSignal(
+  req: express.Request,
+  res: express.Response
+): { controller: AbortController; dispose: () => void } {
+  const controller = new AbortController();
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  const onReqAborted = () => {
+    controller.abort();
+  };
+  res.on("close", onResClose);
+  req.on("aborted", onReqAborted);
+
+  const dispose = () => {
+    res.off("close", onResClose);
+    req.off("aborted", onReqAborted);
+  };
+  return { controller, dispose };
+}
+
+function handleServerError(
+  res: express.Response,
+  error: unknown,
+  reqController?: AbortController
+): void {
+  if (reqController?.signal.aborted || isAbortLikeError(error)) {
+    if (!res.headersSent) {
+      res.status(499).json({ error: "请求已取消。", code: "CANCELLED" });
+    }
+    return;
+  }
+  if (error instanceof WorkflowSecurityError || error instanceof LocalStorageSecurityError) {
+    res.status(error.statusCode).json({ error: error.message, code: error.code });
+    return;
+  }
+  const formatted = formatGeminiError(error);
+  res.status(formatted.statusCode).json({ error: formatted.message, code: formatted.code });
+}
+
+async function startServer() {
+  configureSandboxShutdownHooks({ autoExit: false });
+  setConfirmationExecutor(executeConfirmedStewardAction);
+  setSchedulerPushHandler(sendWhatsAppOwnerText);
+  setSecurityAlertPushHandler(sendWhatsAppOwnerText);
+  setSchedulerTaskRunner(async (task) => {
+    const { verifiedItems } = listStoredMemories();
+    const res = await runOrchestrator({
+      prompt: task.prompt,
+      agentId: "orchestrator",
+      memories: verifiedItems.filter((m) => m.authorized),
+      externalTools: listStoredExternalTools(),
+      executionContext: {
+        sessionId: "scheduler",
+        workflowId: "proactive-schedule",
+        taskId: task.id,
+        isScheduled: true,
+        requireWriteConfirmation: true,
+      },
+    });
+    return {
+      reply: res.reply,
+      pendingConfirmations: res.pendingConfirmations,
+    };
+  });
+
+  const app = express();
+  app.set("trust proxy", resolveTrustProxyConfig());
+  app.use(express.json({ limit: "1mb" }));
+  app.use("/api", apiCsrfAndCorsMiddleware);
+  app.use("/api", sessionMiddleware);
+
+  // Health & platform status (never leaks secrets)
+  app.get("/api/health", (_req, res) => {
+    res.json({
+      ok: true,
+      platform: "Universal AI",
+      geminiConfigured: isGeminiConfigured(),
+      defaultModel: DEFAULT_MODEL,
+      availableModels: FREE_MODELS,
+      defaultFallbackOrder: DEFAULT_FALLBACK_ORDER,
+    });
+  });
+
+  // Model catalog & local Ollama discovery (never leaks secrets or API keys)
+  app.get("/api/models", async (_req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const catalog = await getModelCatalog();
+      res.json(catalog);
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  // Public Multi-Agent Registry
+  app.get("/api/agents", (_req, res) => {
+    res.json({ agents: getPublicAgentRegistry() });
+  });
+
+  // Master Agent & Sub-Agent Execution Endpoint
+  app.post("/api/agent/chat", async (req: RequestWithTrustedSession, res) => {
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const body = req.body ?? {};
+      const result = await runOrchestrator({
+        prompt: String(body.prompt ?? ""),
+        agentId: body.agentId,
+        model: body.model,
+        fallbackConfig: body.fallbackConfig,
+        history: Array.isArray(body.history) ? body.history : [],
+        memories: Array.isArray(body.memories) ? body.memories : [],
+        externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
+        toolToggles: body.toolToggles,
+        signal: reqController.signal,
+        executionContext: {
+          sessionId: req.trustedSessionId,
+          workflowId: sanitizeString(body.workflowId, 64) || "chat",
+          taskId: sanitizeString(body.taskId, 64) || "chat-turn",
+          confirmedIdempotencyKeys: Array.isArray(body.confirmedIdempotencyKeys)
+            ? body.confirmedIdempotencyKeys.map(String)
+            : undefined,
+        },
+      });
+      res.json(result);
+    } catch (error) {
+      handleServerError(res, error, reqController);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Task Planner: Decompose Goal into Structured Steps
+  app.post("/api/planner/decompose", async (req, res) => {
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const body = req.body ?? {};
+      const plan = await decomposeTaskGoal({
+        goal: String(body.goal ?? ""),
+        model: body.model,
+        fallbackConfig: body.fallbackConfig,
+        memories: Array.isArray(body.memories) ? body.memories : [],
+        signal: reqController.signal,
+      });
+      res.json(plan);
+    } catch (error) {
+      handleServerError(res, error, reqController);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Task Planner: Execute Single Step
+  app.post("/api/planner/execute-step", async (req: RequestWithTrustedSession, res) => {
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const body = req.body ?? {};
+      if (!body.step || typeof body.step !== "object") {
+        res.status(400).json({ error: "缺少待执行的任务步骤。", code: "BAD_REQUEST" });
+        return;
+      }
+      const result = await executePlanStep({
+        goal: String(body.goal ?? ""),
+        step: body.step,
+        previousResults: Array.isArray(body.previousResults) ? body.previousResults : [],
+        sessionId: req.trustedSessionId,
+        planId: sanitizeString(body.planId, 64) || "planner",
+        model: body.model,
+        fallbackConfig: body.fallbackConfig,
+        memories: Array.isArray(body.memories) ? body.memories : [],
+        externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
+        signal: reqController.signal,
+      });
+      res.json(result);
+    } catch (error) {
+      handleServerError(res, error, reqController);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Collaborative Multi-Agent: Decompose Goal into Sub-Agent Tasks (atomic owner claim before LLM)
+  app.post("/api/collaborative/decompose", async (req: RequestWithTrustedSession, res) => {
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const body = req.body ?? {};
+      const plan = await decomposeCollaborativeTasks({
+        userGoal: String(body.userGoal ?? ""),
+        sessionId: req.trustedSessionId,
+        workflowId: typeof body.workflowId === "string" ? body.workflowId : undefined,
+        model: body.model,
+        fallbackConfig: body.fallbackConfig,
+        memories: Array.isArray(body.memories) ? body.memories : [],
+        signal: reqController.signal,
+      });
+      res.json(plan);
+    } catch (error) {
+      handleServerError(res, error, reqController);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Collaborative Multi-Agent: Execute Single Sub-Agent Task
+  app.post("/api/collaborative/execute-task", async (req: RequestWithTrustedSession, res) => {
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const body = req.body ?? {};
+      if (!body.task || typeof body.task !== "object") {
+        res.status(400).json({ error: "缺少待执行的子任务对象。", code: "BAD_REQUEST" });
+        return;
+      }
+      const workflowId = sanitizeString(body.workflowId, 64) || "default";
+      const sessionId = req.trustedSessionId || "";
+
+      const result = await executeSubAgentTask({
+        task: body.task,
+        priorOutputs: body.priorOutputs && typeof body.priorOutputs === "object" ? body.priorOutputs : {},
+        sessionId,
+        workflowId,
+        model: body.model,
+        fallbackConfig: body.fallbackConfig,
+        memories: Array.isArray(body.memories) ? body.memories : [],
+        externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
+        confirmedIdempotencyKeys: Array.isArray(body.confirmedIdempotencyKeys)
+          ? body.confirmedIdempotencyKeys.map(String)
+          : undefined,
+        signal: reqController.signal,
+      });
+      res.json(result);
+    } catch (error) {
+      handleServerError(res, error, reqController);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Collaborative Multi-Agent: Dynamic Replanning
+  app.post("/api/collaborative/dynamic-replanning", async (req: RequestWithTrustedSession, res) => {
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const body = req.body ?? {};
+      const workflowId = sanitizeString(body.workflowId, 64);
+      if (workflowId && workflowId !== "default") {
+        verifyWorkflowOwner({ sessionId: req.trustedSessionId || "", workflowId });
+      }
+      const result = await evaluateDynamicReplanning({
+        userGoal: String(body.userGoal ?? ""),
+        tasks: Array.isArray(body.tasks) ? body.tasks : [],
+        dynamicRounds: Number(body.dynamicRounds) || 0,
+        dynamicTasksCount: Number(body.dynamicTasksCount) || 0,
+        model: body.model,
+        fallbackConfig: body.fallbackConfig,
+        memories: Array.isArray(body.memories) ? body.memories : [],
+        signal: reqController.signal,
+      });
+      res.json(result);
+    } catch (error) {
+      handleServerError(res, error, reqController);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Collaborative Multi-Agent: Cross-Agent Consistency & Contradiction Verification
+  app.post("/api/collaborative/verify-consistency", async (req: RequestWithTrustedSession, res) => {
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const body = req.body ?? {};
+      const workflowId = sanitizeString(body.workflowId, 64);
+      if (workflowId && workflowId !== "default") {
+        verifyWorkflowOwner({ sessionId: req.trustedSessionId || "", workflowId });
+      }
+      const result = await verifyCrossAgentConsistency({
+        userGoal: String(body.userGoal ?? ""),
+        tasks: Array.isArray(body.tasks) ? body.tasks : [],
+        model: body.model,
+        fallbackConfig: body.fallbackConfig,
+        signal: reqController.signal,
+      });
+      res.json(result);
+    } catch (error) {
+      handleServerError(res, error, reqController);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Collaborative Multi-Agent: Cancel Active Sub-Agent Task (with session + workflow ownership check)
+  app.post("/api/collaborative/cancel-task", (req: RequestWithTrustedSession, res) => {
+    const taskId = typeof req.body?.taskId === "string" ? req.body.taskId : "";
+    const workflowId = sanitizeString(req.body?.workflowId, 64) || "default";
+    const sessionId = req.trustedSessionId || "";
+
+    const result = cancelActiveTask({ sessionId, workflowId, taskId });
+    if (result.forbidden) {
+      res.status(403).json({
+        ok: false,
+        taskId,
+        workflowId,
+        stopped: false,
+        error: result.error ?? "无权取消其他会话的任务。",
+      });
+      return;
+    }
+    res.json({ ok: true, taskId, workflowId, stopped: result.stopped });
+  });
+
+  // Collaborative Multi-Agent: Cancel Entire Active Workflow (with session + workflow ownership check)
+  app.post("/api/collaborative/cancel-workflow", (req: RequestWithTrustedSession, res) => {
+    const workflowId = sanitizeString(req.body?.workflowId, 64) || "default";
+    const taskIds = Array.isArray(req.body?.taskIds) ? req.body.taskIds.map(String) : [];
+    const sessionId = req.trustedSessionId || "";
+
+    const result = cancelAllTasks({ sessionId, workflowId, taskIds });
+    if (result.forbidden) {
+      res.status(403).json({
+        ok: false,
+        workflowId,
+        cancelledCount: 0,
+        error: result.error ?? "无权取消其他会话的工作流。",
+      });
+      return;
+    }
+    res.json({ ok: true, workflowId, cancelledCount: result.cancelledCount });
+  });
+
+  // Collaborative Multi-Agent: Validate DAG for Cycles
+  app.post("/api/collaborative/validate-dag", (req, res) => {
+    const tasks = Array.isArray(req.body?.tasks) ? req.body.tasks : [];
+    const result = checkDagCycles(tasks);
+    res.json(result);
+  });
+
+  // Direct Tool Test: Sandboxed JavaScript Execution (Controlled internal endpoint)
+  app.post("/api/tools/code-exec", async (req, res) => {
+    if (isSandboxShuttingDown()) {
+      res.status(503).json({
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: 0,
+        error: "服务正在关闭，已停止接收新的沙箱执行任务。",
+      });
+      return;
+    }
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const code = typeof req.body?.code === "string" ? req.body.code : "";
+      const result = await executeInSandbox(code, reqController.signal);
+      if (reqController.signal.aborted && !res.headersSent) {
+        res.status(499).json(result);
+        return;
+      }
+      res.json(result);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Direct Tool Test: SSRF-Safe External API Connector
+  app.post("/api/tools/external-api", async (req: RequestWithTrustedSession, res) => {
+    const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
+    try {
+      const url = sanitizeString(req.body?.url, 2048);
+      const policy = resolveExternalToolPolicy({ method: req.body?.method });
+      const headers =
+        req.body?.headers && typeof req.body.headers === "object" ? req.body.headers : undefined;
+      const body = req.body?.body;
+
+      const result = await callExternalApi(
+        {
+          url,
+          method: policy.method,
+          headers,
+          body,
+          sideEffect: policy.sideEffect,
+          allowAutoRetry: policy.allowAutoRetry,
+          ...(policy.sideEffect === "write"
+            ? {
+                idempotencyContext: {
+                  sessionId: req.trustedSessionId || "default-session",
+                  workflowId: sanitizeString(req.body?.workflowId, 64) || "direct-tool",
+                  taskId: sanitizeString(req.body?.taskId, 64) || "manual-call",
+                  toolName: "direct_external_api",
+                  args: { url, method: policy.method, body: body ?? null },
+                  userConfirmedUncertainRetry: Boolean(req.body?.userConfirmedUncertainRetry),
+                },
+              }
+            : {}),
+        },
+        reqController.signal
+      );
+      if (reqController.signal.aborted && !res.headersSent) {
+        res.status(499).json(result);
+        return;
+      }
+      res.status(result.ok || result.status > 0 ? 200 : 400).json(result);
+    } finally {
+      dispose();
+    }
+  });
+
+  // Local Disk JSON Storage (protected by existing apiCsrfAndCorsMiddleware & uai_sid sessionMiddleware)
+  app.get("/api/storage/sessions", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      const sessions = listStoredSessions();
+      res.json({ ok: true, sessions });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.get("/api/storage/sessions/:id", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      const session = getStoredSession(String(req.params.id ?? ""));
+      if (!session) {
+        res.status(404).json({ error: "未找到对应的本地历史会话。", code: "NOT_FOUND" });
+        return;
+      }
+      res.json({ ok: true, session });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.post("/api/storage/sessions/save", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const saved = saveStoredSession(req.body?.session);
+      res.json({ ok: true, session: saved });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.post("/api/storage/sessions/rename", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const updated = renameStoredSession(String(req.body?.id ?? ""), req.body?.title);
+      if (!updated) {
+        res.status(404).json({ error: "未找到对应的本地历史会话。", code: "NOT_FOUND" });
+        return;
+      }
+      res.json({ ok: true, session: updated });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.post("/api/storage/sessions/delete", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const deleted = deleteStoredSession(String(req.body?.id ?? ""));
+      res.json({ ok: true, deleted });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.get("/api/storage/memories", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      const { items, verifiedItems } = listStoredMemories();
+      res.json({ ok: true, items, verifiedCount: verifiedItems.length });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.post("/api/storage/memories/save", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const result = saveStoredMemories(req.body?.items);
+      res.json({ ok: true, items: result.items, verifiedCount: result.verifiedCount });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.get("/api/storage/external-tools", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      const tools = listStoredExternalTools();
+      res.json({ ok: true, tools });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.post("/api/storage/external-tools/save", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const tools = saveStoredExternalTools(req.body?.tools);
+      res.json({ ok: true, tools });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  // Steward runtime status: quota, scheduler, skills, host metrics, pending confirmations (protected by CSRF + session)
+  app.get("/api/assistant/status", (req: RequestWithTrustedSession, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const host = getHostHealthMetrics();
+      const sessionId = req.trustedSessionId || "default-session";
+      res.json({
+        ok: true,
+        uptimeSeconds: host.uptimeSeconds,
+        memoryRssMb: host.processRssMb,
+        host,
+        whatsappConnected: isWhatsAppConnected(),
+        quota: getUsageSnapshot(),
+        schedulesCount: getSchedulerCount(),
+        schedules: listScheduledTasks(),
+        skills: listSkillPlaybooks(),
+        lessonsCount: listLessons().length,
+        backupsCount: listBackups().length,
+        latestBackup: listBackups()[0] ?? null,
+        pendingConfirmations: listPendingConfirmations(sessionId),
+        schedulerPendingCount: listPendingConfirmations("scheduler").length,
+      });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  // High-risk action secondary confirmation endpoint (protected by CSRF + session)
+  app.post("/api/assistant/confirm", async (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const decision = req.body?.decision === "cancel" ? "cancel" : "confirm";
+      const confirmationId =
+        typeof req.body?.confirmationId === "string" ? req.body.confirmationId : undefined;
+      const result = await resolvePendingConfirmation({
+        sessionId: req.trustedSessionId,
+        decision,
+        confirmationId,
+        allowedSessionIds: confirmationId ? [req.trustedSessionId, "scheduler"] : undefined,
+        executor: executeConfirmedStewardAction,
+      });
+      res.json({ ok: result.handled, ...result });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  // Unknown API route 404
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "未找到对应的 API 接口。", code: "NOT_FOUND" });
+  });
+
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, "dist");
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get("*", (_req, res) => {
+        res.sendFile(path.join(distPath, "index.html"));
+      });
+    }
+  }
+
+  const runMaintenance = () => {
+    try {
+      const removedLogs = cleanupOldLogs();
+      const inboxDaysRaw = Number.parseInt(process.env.INBOX_RETENTION_DAYS?.trim() || "30", 10);
+      const inboxDays = Number.isFinite(inboxDaysRaw) && inboxDaysRaw >= 1 ? inboxDaysRaw : 30;
+      const inboxResult = cleanupOldInboxFiles(inboxDays);
+      if (removedLogs > 0 || inboxResult.removed > 0) {
+        writeAppLog(
+          "INFO",
+          "maintenance",
+          `自动清理完成：删除过期日志 ${removedLogs} 个，清理收件箱旧附件 ${inboxResult.removed} 个。`
+        );
+      }
+    } catch (err) {
+      writeAppLog("WARN", "maintenance", `维护任务异常: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  let maintenanceTimer: NodeJS.Timeout | null = null;
+  const httpServer = app.listen(PORT, HOST, () => {
+    writeAppLog("INFO", "server", `Universal AI server started at http://${HOST}:${PORT}`);
+    console.log(`Universal AI server running at http://${HOST}:${PORT}`);
+    runMaintenance();
+    maintenanceTimer = setInterval(runMaintenance, 6 * 60 * 60 * 1000);
+    maintenanceTimer.unref?.();
+    startDailyBackupScheduler();
+    startScheduler();
+    void startWhatsAppBot();
+  });
+
+  let shuttingDownServer = false;
+  const gracefulShutdown = async (sig: "SIGTERM" | "SIGINT") => {
+    if (shuttingDownServer) return;
+    shuttingDownServer = true;
+    writeAppLog("INFO", "server", `收到 ${sig}，开始优雅关闭服务。`);
+    console.log(`[server] 收到 ${sig}，开始停止接收新请求、停止调度器、取消活跃任务、关闭 WhatsApp 并终止全部沙箱子进程...`);
+    if (maintenanceTimer) {
+      clearInterval(maintenanceTimer);
+      maintenanceTimer = null;
+    }
+    try {
+      httpServer.close();
+    } catch {
+      // Ignore close errors
+    }
+    stopDailyBackupScheduler();
+    stopScheduler();
+    cancelAllActiveTasksOnShutdown();
+    await stopWhatsAppBot();
+    await shutdownAllSandboxes(`服务端收到 ${sig} 信号`);
+    process.exit(0);
+  };
+
+  process.once("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+  process.once("SIGINT", () => void gracefulShutdown("SIGINT"));
+}
+
+process.on("unhandledRejection", (reason) => {
+  writeAppLog("ERROR", "process", `unhandledRejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`);
+  console.error("[server] 捕获未处理的 Promise 异常（已隔离防崩溃）:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  writeAppLog("ERROR", "process", `uncaughtException: ${err.stack || err.message}`);
+  console.error("[server] 捕获未捕获异常（已记录日志）:", err.stack || err.message);
+});
+
+startServer().catch((err) => {
+  writeAppLog("ERROR", "server", `启动失败: ${err instanceof Error ? err.stack || err.message : String(err)}`);
+  console.error("Failed to start Universal AI server:", err);
+  process.exit(1);
+});
