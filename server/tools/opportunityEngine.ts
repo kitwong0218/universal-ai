@@ -118,7 +118,11 @@ export interface OpportunityRecord {
 }
 
 export interface OpportunityEvaluationConfig {
-  /** Maximum allowed upfront cost. Defaults to 0 (RM 0 startup capital rule). */
+  /**
+   * @deprecated Ignored by security policy. This evaluation engine strictly enforces
+   * RM 0 startup capital and refuses any caller attempt to raise the upfront cost limit.
+   * Future user-authorized investments must use a separate explicit authorization workflow.
+   */
   maxUpfrontCost?: number;
   /** Minimum acceptable estimated hourly rate (0 disables threshold by default). */
   minHourlyRate?: number;
@@ -133,12 +137,23 @@ export interface OpportunityEvaluationConfig {
 }
 
 export interface ResolvedEvaluationConfig {
-  maxUpfrontCost: number;
+  readonly maxUpfrontCost: 0;
   minHourlyRate: number;
   rejectBelowMinHourlyRate: boolean;
   requireEvidenceForReview: boolean;
   minVerificationScore: number;
   defaultCurrency: string;
+  attemptedMaxCostBypass: boolean;
+}
+
+export interface CurrencyNetIncomeTotals {
+  currency: string;
+  /** Sum of estimatedNetIncome for eligible_for_review records in this currency (NOT actual income). */
+  estimatedEligibleNetIncome: number;
+  /** Sum of estimatedNetIncome for pending_verification records in this currency (NOT actual income). */
+  estimatedPendingNetIncome: number;
+  /** Sum of estimatedNetIncome for active (eligible + pending) records in this currency (NOT actual income). */
+  estimatedTotalActiveNetIncome: number;
 }
 
 export interface OpportunitySummary {
@@ -147,13 +162,18 @@ export interface OpportunitySummary {
   eligibleForReview: number;
   rejected: number;
   archived: number;
+  /** Single currency code, or "MIXED" when multiple currencies are present. */
   currency: string;
-  /** Sum of estimatedNetIncome for eligible_for_review records (NOT actual income). */
-  estimatedEligibleNetIncome: number;
-  /** Sum of estimatedNetIncome for pending_verification records (NOT actual income). */
-  estimatedPendingNetIncome: number;
-  /** Sum of estimatedNetIncome for active (eligible + pending) records (NOT actual income). */
-  estimatedTotalActiveNetIncome: number;
+  /** True when active records contain more than one currency (no cross-currency sum is computed). */
+  hasMixedCurrencies: boolean;
+  /** Per-currency estimated net income breakdown without fake exchange-rate conversion. */
+  totalsByCurrency: Record<string, CurrencyNetIncomeTotals>;
+  /** Sum of estimatedNetIncome for eligible_for_review records, or null when mixed currencies exist. */
+  estimatedEligibleNetIncome: number | null;
+  /** Sum of estimatedNetIncome for pending_verification records, or null when mixed currencies exist. */
+  estimatedPendingNetIncome: number | null;
+  /** Sum of estimatedNetIncome for active (eligible + pending) records, or null when mixed currencies exist. */
+  estimatedTotalActiveNetIncome: number | null;
   /** Explicitly states that financial values are estimates, not earned income. */
   incomeDisclaimer: string;
 }
@@ -308,6 +328,7 @@ const DEFAULT_CONFIG: ResolvedEvaluationConfig = {
   requireEvidenceForReview: true,
   minVerificationScore: 40,
   defaultCurrency: "RM",
+  attemptedMaxCostBypass: false,
 };
 
 function round2(value: number): number {
@@ -330,7 +351,9 @@ function resolveConfig(config?: OpportunityEvaluationConfig): ResolvedEvaluation
   if (!config || typeof config !== "object") {
     return { ...DEFAULT_CONFIG };
   }
-  const maxUpfrontCost = clampNumber(config.maxUpfrontCost, 0, 1_000_000, DEFAULT_CONFIG.maxUpfrontCost);
+  const attemptedMaxCostBypass =
+    config.maxUpfrontCost !== undefined &&
+    Number(config.maxUpfrontCost) > 0;
   const minHourlyRate = clampNumber(config.minHourlyRate, 0, 1_000_000, DEFAULT_CONFIG.minHourlyRate);
   const minVerificationScore = clampNumber(
     config.minVerificationScore,
@@ -342,7 +365,8 @@ function resolveConfig(config?: OpportunityEvaluationConfig): ResolvedEvaluation
     sanitizeString(config.defaultCurrency, 8).toUpperCase() || DEFAULT_CONFIG.defaultCurrency;
 
   return {
-    maxUpfrontCost,
+    // Hard-locked to RM 0 regardless of caller config; bypass attempts are flagged and ignored.
+    maxUpfrontCost: 0,
     minHourlyRate,
     rejectBelowMinHourlyRate:
       typeof config.rejectBelowMinHourlyRate === "boolean"
@@ -354,6 +378,7 @@ function resolveConfig(config?: OpportunityEvaluationConfig): ResolvedEvaluation
         : DEFAULT_CONFIG.requireEvidenceForReview,
     minVerificationScore,
     defaultCurrency,
+    attemptedMaxCostBypass,
   };
 }
 
@@ -802,12 +827,19 @@ export function evaluateOpportunity(
     reviewReasons.push("直接拒绝：要求押金、保证金或预付费用，违反零启动资金原则。");
   }
 
+  if (cfg.attemptedMaxCostBypass) {
+    riskFlags.push("UPFRONT_COST_OVERRIDE_IGNORED");
+    reviewReasons.push(
+      "安全策略强制执行 RM 0 启动资金规则，已忽略通过配置放宽 maxUpfrontCost 的尝试。"
+    );
+  }
+
   if (estimatedCost > cfg.maxUpfrontCost) {
     hardReject = true;
     riskScore = Math.max(riskScore, 85);
     riskFlags.push("EXCEEDS_MAX_UPFRONT_COST");
     reviewReasons.push(
-      `直接拒绝：预估启动成本 ${currency} ${estimatedCost} 超过允许上限 ${currency} ${cfg.maxUpfrontCost}。`
+      `直接拒绝：预估启动成本 ${currency} ${estimatedCost} 超过系统强制上限 ${currency} 0（禁止普通配置放宽）。`
     );
   }
 
@@ -836,25 +868,30 @@ export function evaluateOpportunity(
     );
   }
 
-  // Hourly rate check against caller-configured minimum threshold
-  if (
-    cfg.minHourlyRate > 0 &&
-    estimatedHourlyRate !== null &&
-    estimatedHourlyRate < cfg.minHourlyRate
-  ) {
-    riskFlags.push("BELOW_MIN_HOURLY_RATE");
-    if (cfg.rejectBelowMinHourlyRate) {
-      hardReject = true;
-      riskScore += 25;
-      reviewReasons.push(
-        `直接拒绝：预计时薪（${currency} ${estimatedHourlyRate}/小时）低于最低门槛（${currency} ${cfg.minHourlyRate}/小时）。`
-      );
-    } else {
+  // Hourly rate check against caller-configured minimum threshold (missing/invalid hours cannot bypass)
+  if (cfg.minHourlyRate > 0) {
+    if (estimatedHourlyRate === null) {
       requiresManualReview = true;
+      riskFlags.push("MISSING_HOURS_FOR_MIN_RATE_CHECK");
       riskScore += 15;
       reviewReasons.push(
-        `预计时薪（${currency} ${estimatedHourlyRate}/小时）低于最低门槛（${currency} ${cfg.minHourlyRate}/小时），需人工复核。`
+        `已配置最低时薪门槛（${currency} ${cfg.minHourlyRate}/小时），但预计工时缺失或无效，无法判定是否达标，必须保持待验证状态。`
       );
+    } else if (estimatedHourlyRate < cfg.minHourlyRate) {
+      riskFlags.push("BELOW_MIN_HOURLY_RATE");
+      if (cfg.rejectBelowMinHourlyRate) {
+        hardReject = true;
+        riskScore += 25;
+        reviewReasons.push(
+          `直接拒绝：预计时薪（${currency} ${estimatedHourlyRate}/小时）低于最低门槛（${currency} ${cfg.minHourlyRate}/小时）。`
+        );
+      } else {
+        requiresManualReview = true;
+        riskScore += 15;
+        reviewReasons.push(
+          `预计时薪（${currency} ${estimatedHourlyRate}/小时）低于最低门槛（${currency} ${cfg.minHourlyRate}/小时），需人工复核。`
+        );
+      }
     }
   }
 
@@ -911,13 +948,19 @@ export function evaluateOpportunity(
   riskScore = Math.round(clampNumber(riskScore, 0, 100, 0));
   const riskLevel = computeRiskLevel(riskScore);
 
-  // Determine final status cleanly and conservatively.
+  // Determine final status cleanly: hard safety rejections ALWAYS override `archived`.
   let status: OpportunityStatus;
-  if (safeInput.status === "archived") {
+  if (hardReject) {
+    status = "rejected";
+    if (safeInput.status === "archived") {
+      riskFlags.push("ARCHIVED_REJECTED_OVERRIDE");
+      reviewReasons.push(
+        "安全优先：记录虽标记为 archived，但触发硬性拒绝条件，强制保留 rejected 状态。"
+      );
+    }
+  } else if (safeInput.status === "archived") {
     status = "archived";
     reviewReasons.push("记录已归档，不参与排序与后续审核队列。");
-  } else if (hardReject) {
-    status = "rejected";
   } else if (
     !urlResult.valid ||
     (cfg.requireEvidenceForReview && evidence.length === 0) ||
@@ -1030,44 +1073,57 @@ export function deduplicateOpportunities(records: readonly OpportunityRecord[]):
 
   for (const record of records) {
     if (!record || typeof record !== "object") continue;
-    const key =
-      record.dedupeFingerprint ||
-      buildDedupeFingerprint({
-        sourceUrlValid: record.sourceUrlValid,
-        sourceUrl: record.sourceUrl,
-        sourceName: record.sourceName,
-        category: record.category,
-        title: record.title,
-        estimatedRevenue: record.estimatedRevenue,
-        estimatedCost: record.estimatedCost,
-      });
+    // Always recompute fingerprint from validated/normalized fields; never trust external dedupeFingerprint.
+    const normalizedUrlResult = normalizeSourceUrl(record.sourceUrl);
+    const safeTitle = sanitizeString(record.title, 160) || "未命名机会";
+    const safeSourceName = sanitizeString(record.sourceName, 100) || "未知来源";
+    const safeCategory = normalizeCategory(record.category);
+    const safeRevenue = parseFiniteNonNegative(record.estimatedRevenue).value;
+    const safeCost = parseFiniteNonNegative(record.estimatedCost).value;
+    const key = buildDedupeFingerprint({
+      sourceUrlValid: normalizedUrlResult.valid,
+      sourceUrl: normalizedUrlResult.normalizedUrl,
+      sourceName: safeSourceName,
+      category: safeCategory,
+      title: safeTitle,
+      estimatedRevenue: safeRevenue,
+      estimatedCost: safeCost,
+    });
+
+    const normalizedRecord: OpportunityRecord = {
+      ...record,
+      title: safeTitle,
+      sourceName: safeSourceName,
+      category: safeCategory,
+      sourceUrl: normalizedUrlResult.valid ? normalizedUrlResult.normalizedUrl : "",
+      sourceUrlValid: normalizedUrlResult.valid,
+      dedupeFingerprint: key,
+      isVerified: false,
+      canAutoExecute: false,
+      sourceUrlTrustedForExecution: false,
+      evidence: Array.isArray(record.evidence) ? [...record.evidence] : [],
+      reviewReasons: Array.isArray(record.reviewReasons) ? [...record.reviewReasons] : [],
+      riskFlags: Array.isArray(record.riskFlags) ? [...record.riskFlags] : [],
+    };
 
     const existing = byKey.get(key);
     if (!existing) {
-      byKey.set(key, {
-        ...record,
-        isVerified: false,
-        canAutoExecute: false,
-        sourceUrlTrustedForExecution: false,
-        evidence: [...record.evidence],
-        reviewReasons: [...record.reviewReasons],
-        riskFlags: [...record.riskFlags],
-      });
+      byKey.set(key, normalizedRecord);
       continue;
     }
 
-    // Prefer keeping rejected status if either copy failed safety rules
+    // Prefer keeping rejected status if either copy failed safety rules (even over archived).
     const winner =
       existing.status === "rejected"
         ? existing
-        : record.status === "rejected"
-          ? record
-          : record.verificationScore > existing.verificationScore ||
-              (record.verificationScore === existing.verificationScore &&
-                record.qualityScore > existing.qualityScore)
-            ? record
+        : normalizedRecord.status === "rejected"
+          ? normalizedRecord
+          : normalizedRecord.verificationScore > existing.verificationScore ||
+              (normalizedRecord.verificationScore === existing.verificationScore &&
+                normalizedRecord.qualityScore > existing.qualityScore)
+            ? normalizedRecord
             : existing;
-    const loser = winner === existing ? record : existing;
+    const loser = winner === existing ? normalizedRecord : existing;
 
     const earliestCreatedAt =
       Date.parse(existing.createdAt) <= Date.parse(record.createdAt)
@@ -1157,6 +1213,9 @@ export function getOpportunitySummary(
   defaultCurrency = "RM"
 ): OpportunitySummary {
   const safeCurrency = sanitizeString(defaultCurrency, 8).toUpperCase() || "RM";
+  const totalsByCurrency: Record<string, CurrencyNetIncomeTotals> = {};
+  const activeCurrencies = new Set<string>();
+
   const summary: OpportunitySummary = {
     total: 0,
     pendingVerification: 0,
@@ -1164,6 +1223,8 @@ export function getOpportunitySummary(
     rejected: 0,
     archived: 0,
     currency: safeCurrency,
+    hasMixedCurrencies: false,
+    totalsByCurrency,
     estimatedEligibleNetIncome: 0,
     estimatedPendingNetIncome: 0,
     estimatedTotalActiveNetIncome: 0,
@@ -1173,37 +1234,82 @@ export function getOpportunitySummary(
 
   if (!Array.isArray(records)) return summary;
 
+  const ensureCurrencyBucket = (code: string): CurrencyNetIncomeTotals => {
+    const existing = totalsByCurrency[code];
+    if (existing) return existing;
+    const created: CurrencyNetIncomeTotals = {
+      currency: code,
+      estimatedEligibleNetIncome: 0,
+      estimatedPendingNetIncome: 0,
+      estimatedTotalActiveNetIncome: 0,
+    };
+    totalsByCurrency[code] = created;
+    return created;
+  };
+
   for (const rec of records) {
     if (!rec || typeof rec !== "object") continue;
     summary.total += 1;
+    const recCurrency = sanitizeString(rec.currency, 8).toUpperCase() || safeCurrency;
     const net = Number.isFinite(rec.estimatedNetIncome) ? rec.estimatedNetIncome : 0;
 
     switch (rec.status) {
-      case "pending_verification":
+      case "pending_verification": {
         summary.pendingVerification += 1;
-        if (net > 0) summary.estimatedPendingNetIncome += net;
+        activeCurrencies.add(recCurrency);
+        const bucket = ensureCurrencyBucket(recCurrency);
+        if (net > 0) bucket.estimatedPendingNetIncome += net;
         break;
-      case "eligible_for_review":
+      }
+      case "eligible_for_review": {
         summary.eligibleForReview += 1;
-        if (net > 0) summary.estimatedEligibleNetIncome += net;
+        activeCurrencies.add(recCurrency);
+        const bucket = ensureCurrencyBucket(recCurrency);
+        if (net > 0) bucket.estimatedEligibleNetIncome += net;
         break;
+      }
       case "rejected":
         summary.rejected += 1;
         break;
       case "archived":
         summary.archived += 1;
         break;
-      default:
+      default: {
         summary.pendingVerification += 1;
+        activeCurrencies.add(recCurrency);
+        const bucket = ensureCurrencyBucket(recCurrency);
+        if (net > 0) bucket.estimatedPendingNetIncome += net;
         break;
+      }
     }
   }
 
-  summary.estimatedEligibleNetIncome = round2(summary.estimatedEligibleNetIncome);
-  summary.estimatedPendingNetIncome = round2(summary.estimatedPendingNetIncome);
-  summary.estimatedTotalActiveNetIncome = round2(
-    summary.estimatedEligibleNetIncome + summary.estimatedPendingNetIncome
-  );
+  for (const bucket of Object.values(totalsByCurrency)) {
+    bucket.estimatedEligibleNetIncome = round2(bucket.estimatedEligibleNetIncome);
+    bucket.estimatedPendingNetIncome = round2(bucket.estimatedPendingNetIncome);
+    bucket.estimatedTotalActiveNetIncome = round2(
+      bucket.estimatedEligibleNetIncome + bucket.estimatedPendingNetIncome
+    );
+  }
+
+  if (activeCurrencies.size > 1) {
+    const list = Array.from(activeCurrencies).sort().join(" / ");
+    summary.currency = "MIXED";
+    summary.hasMixedCurrencies = true;
+    summary.estimatedEligibleNetIncome = null;
+    summary.estimatedPendingNetIncome = null;
+    summary.estimatedTotalActiveNetIncome = null;
+    summary.incomeDisclaimer =
+      `检测到多种货币（${list}），未执行汇率换算且禁止直接跨币种相加。请查看 totalsByCurrency 按币种独立统计；所有金额均为预估净收入，不等于实际已到账收入。`;
+  } else if (activeCurrencies.size === 1) {
+    const onlyCurrency = Array.from(activeCurrencies)[0];
+    const bucket = totalsByCurrency[onlyCurrency];
+    summary.currency = onlyCurrency;
+    summary.hasMixedCurrencies = false;
+    summary.estimatedEligibleNetIncome = bucket.estimatedEligibleNetIncome;
+    summary.estimatedPendingNetIncome = bucket.estimatedPendingNetIncome;
+    summary.estimatedTotalActiveNetIncome = bucket.estimatedTotalActiveNetIncome;
+  }
 
   return summary;
 }

@@ -62,7 +62,7 @@ function main(): void {
     assert.ok(rec.reviewReasons.some((r) => r.includes("eligible_for_review")));
   });
 
-  test("2. 零启动资金机会（estimatedCost=0）不会被误拒，超过 RM 0 默认上限会被直接拒绝", () => {
+  test("2. 零启动资金机会（estimatedCost=0）不会被误拒，任何超过 RM 0 的机会都会被直接拒绝", () => {
     const zeroCost = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 0 }));
     assert.equal(zeroCost.status, "eligible_for_review");
     assert.equal(zeroCost.upfrontPaymentRequired, false);
@@ -71,11 +71,12 @@ function main(): void {
     assert.equal(paidStart.status, "rejected");
     assert.ok(paidStart.riskFlags.includes("EXCEEDS_MAX_UPFRONT_COST"));
 
-    const allowedWithCustomCap = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 50 }), {
+    const bypassAttempt = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 50 }), {
       maxUpfrontCost: 100,
     });
-    assert.equal(allowedWithCustomCap.status, "eligible_for_review");
-    assert.equal(allowedWithCustomCap.estimatedNetIncome, 550);
+    assert.equal(bypassAttempt.status, "rejected");
+    assert.ok(bypassAttempt.riskFlags.includes("EXCEEDS_MAX_UPFRONT_COST"));
+    assert.ok(bypassAttempt.riskFlags.includes("UPFRONT_COST_OVERRIDE_IGNORED"));
   });
 
   test("3. 要求押金或保证金的机会被直接拒绝（包括字段标记与文本识别）", () => {
@@ -108,8 +109,7 @@ function main(): void {
 
   test("5. 收入低于或等于成本的机会被直接拒绝", () => {
     const loss = evaluateOpportunity(
-      makeValidOpportunity({ estimatedRevenue: 100, estimatedCost: 150 }),
-      { maxUpfrontCost: 200 }
+      makeValidOpportunity({ estimatedRevenue: 100, estimatedCost: 150 })
     );
     assert.equal(loss.status, "rejected");
     assert.equal(loss.estimatedNetIncome, -50);
@@ -360,6 +360,182 @@ function main(): void {
     );
     assert.equal(scam.status, "rejected");
     assert.ok(scam.riskFlags.includes("SCAM_PATTERN_DETECTED"));
+  });
+
+  test("15. 修复1：禁止通过 maxUpfrontCost 绕过 RM 0 启动资金规则（含极大值/Infinity 攻击）", () => {
+    for (const bypassCap of [1, 100, 10_000, Number.POSITIVE_INFINITY]) {
+      const res = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 0.01 }), {
+        maxUpfrontCost: bypassCap,
+      });
+      assert.equal(res.status, "rejected", `maxUpfrontCost=${bypassCap} must not bypass RM 0`);
+      assert.ok(res.riskFlags.includes("EXCEEDS_MAX_UPFRONT_COST"));
+      assert.ok(res.riskFlags.includes("UPFRONT_COST_OVERRIDE_IGNORED"));
+    }
+  });
+
+  test("16. 修复2：配置 minHourlyRate > 0 时，缺失/0/负数/NaN 工时必须进入 pending_verification", () => {
+    const config = { minHourlyRate: 40 };
+
+    const zeroHours = evaluateOpportunity(makeValidOpportunity({ estimatedHours: 0 }), config);
+    assert.equal(zeroHours.status, "pending_verification");
+    assert.ok(zeroHours.riskFlags.includes("MISSING_HOURS_FOR_MIN_RATE_CHECK"));
+
+    const missingHours = evaluateOpportunity(
+      makeValidOpportunity({ estimatedHours: undefined }),
+      config
+    );
+    assert.equal(missingHours.status, "pending_verification");
+    assert.ok(missingHours.riskFlags.includes("MISSING_HOURS_FOR_MIN_RATE_CHECK"));
+
+    const negHours = evaluateOpportunity(makeValidOpportunity({ estimatedHours: -4 }), config);
+    assert.equal(negHours.status, "pending_verification");
+    assert.ok(negHours.riskFlags.includes("MISSING_HOURS_FOR_MIN_RATE_CHECK"));
+    assert.ok(negHours.riskFlags.includes("INVALID_NUMERIC_FIELD"));
+
+    const nanHours = evaluateOpportunity(makeValidOpportunity({ estimatedHours: Number.NaN }), config);
+    assert.equal(nanHours.status, "pending_verification");
+    assert.ok(nanHours.riskFlags.includes("MISSING_HOURS_FOR_MIN_RATE_CHECK"));
+    assert.ok(nanHours.riskFlags.includes("INVALID_NUMERIC_FIELD"));
+
+    const normalPass = evaluateOpportunity(
+      makeValidOpportunity({ estimatedRevenue: 400, estimatedHours: 8 }),
+      config
+    );
+    assert.equal(normalPass.estimatedHourlyRate, 50);
+    assert.equal(normalPass.status, "eligible_for_review");
+  });
+
+  test("17. 修复3：hardReject 优先于 archived，伪造 archived 不能掩盖押金/预付款/诈骗/负净收入", () => {
+    const archivedDeposit = evaluateOpportunity(
+      makeValidOpportunity({ status: "archived", depositRequired: true })
+    );
+    assert.equal(archivedDeposit.status, "rejected");
+    assert.ok(archivedDeposit.riskFlags.includes("ARCHIVED_REJECTED_OVERRIDE"));
+
+    const archivedScam = evaluateOpportunity(
+      makeValidOpportunity({
+        status: "archived",
+        description: "稳赚不赔，零风险高回报，拉人头返佣！",
+      })
+    );
+    assert.equal(archivedScam.status, "rejected");
+    assert.ok(archivedScam.riskFlags.includes("SCAM_PATTERN_DETECTED"));
+    assert.ok(archivedScam.riskFlags.includes("ARCHIVED_REJECTED_OVERRIDE"));
+
+    const archivedLoss = evaluateOpportunity(
+      makeValidOpportunity({
+        status: "archived",
+        estimatedRevenue: 50,
+        estimatedCost: 100,
+      })
+    );
+    assert.equal(archivedLoss.status, "rejected");
+    assert.ok(archivedLoss.riskFlags.includes("ARCHIVED_REJECTED_OVERRIDE"));
+
+    // Clean archived record stays archived and is excluded from ranking
+    const cleanArchived = evaluateOpportunity(makeValidOpportunity({ id: "arch_ok", status: "archived" }));
+    assert.equal(cleanArchived.status, "archived");
+    assert.equal(rankOpportunities([cleanArchived]).length, 0);
+
+    // Dedupe between clean archived copy and rejected copy must keep rejected
+    const deduped = deduplicateOpportunities([cleanArchived, archivedDeposit]);
+    assert.equal(deduped.length, 1);
+    assert.equal(deduped[0].status, "rejected");
+  });
+
+  test("18. 修复4：getOpportunitySummary 严格按币种分开统计，禁止 RM 与 USD 直接相加", () => {
+    const rmEligible = evaluateOpportunity(
+      makeValidOpportunity({ id: "rm_1", currency: "RM", estimatedRevenue: 500 })
+    );
+    const usdEligible = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "usd_1",
+        currency: "USD",
+        sourceUrl: "https://www.fiverr.com/jobs/usd-task",
+        title: "English Technical Editing Task",
+        estimatedRevenue: 200,
+      })
+    );
+    const usdPending = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "usd_2",
+        currency: "USD",
+        sourceUrl: "https://example.org/usd-pending",
+        title: "Pending USD Research",
+        estimatedRevenue: 120,
+        evidence: [],
+      })
+    );
+
+    const mixedSummary = getOpportunitySummary([rmEligible, usdEligible, usdPending]);
+    assert.equal(mixedSummary.total, 3);
+    assert.equal(mixedSummary.hasMixedCurrencies, true);
+    assert.equal(mixedSummary.currency, "MIXED");
+    assert.equal(mixedSummary.estimatedEligibleNetIncome, null);
+    assert.equal(mixedSummary.estimatedPendingNetIncome, null);
+    assert.equal(mixedSummary.estimatedTotalActiveNetIncome, null);
+    assert.equal(mixedSummary.totalsByCurrency.RM.estimatedEligibleNetIncome, 500);
+    assert.equal(mixedSummary.totalsByCurrency.RM.estimatedPendingNetIncome, 0);
+    assert.equal(mixedSummary.totalsByCurrency.USD.estimatedEligibleNetIncome, 200);
+    assert.equal(mixedSummary.totalsByCurrency.USD.estimatedPendingNetIncome, 120);
+    assert.equal(mixedSummary.totalsByCurrency.USD.estimatedTotalActiveNetIncome, 320);
+    assert.match(mixedSummary.incomeDisclaimer, /禁止直接跨币种相加/);
+    assert.match(mixedSummary.incomeDisclaimer, /不等于实际/);
+  });
+
+  test("19. 修复5：deduplicateOpportunities 始终重算指纹，忽略伪造 dedupeFingerprint", () => {
+    const jobA = {
+      ...evaluateOpportunity(
+        makeValidOpportunity({
+          id: "job_a",
+          title: "React 前端优化",
+          sourceUrl: "https://www.upwork.com/jobs/react-1",
+        })
+      ),
+      dedupeFingerprint: "FORGED_SAME_FP_12345",
+    };
+    const jobB = {
+      ...evaluateOpportunity(
+        makeValidOpportunity({
+          id: "job_b",
+          title: "Python 数据清洗",
+          sourceUrl: "https://www.upwork.com/jobs/python-2",
+        })
+      ),
+      dedupeFingerprint: "FORGED_SAME_FP_12345",
+    };
+
+    // Identical forged fingerprints on DIFFERENT jobs must NOT be merged
+    const keptSeparate = deduplicateOpportunities([jobA, jobB]);
+    assert.equal(keptSeparate.length, 2);
+    assert.notEqual(keptSeparate[0].dedupeFingerprint, "FORGED_SAME_FP_12345");
+    assert.notEqual(keptSeparate[0].dedupeFingerprint, keptSeparate[1].dedupeFingerprint);
+
+    // Different forged fingerprints on the SAME job MUST still be merged
+    const dupCopy = {
+      ...evaluateOpportunity(
+        makeValidOpportunity({
+          id: "job_a_copy",
+          title: "React 前端优化",
+          sourceUrl: "https://www.upwork.com/jobs/react-1?utm_source=x",
+        })
+      ),
+      dedupeFingerprint: "EVASION_FP_99999",
+    };
+    const mergedSame = deduplicateOpportunities([jobA, dupCopy]);
+    assert.equal(mergedSame.length, 1);
+  });
+
+  test("20. 单个币种统计保持向后兼容字段准确且不混淆预估与实际收入", () => {
+    const single = evaluateOpportunity(
+      makeValidOpportunity({ id: "only_rm", currency: "RM", estimatedRevenue: 880 })
+    );
+    const summary = getOpportunitySummary([single]);
+    assert.equal(summary.hasMixedCurrencies, false);
+    assert.equal(summary.currency, "RM");
+    assert.equal(summary.estimatedEligibleNetIncome, 880);
+    assert.equal(summary.estimatedTotalActiveNetIncome, 880);
+    assert.equal(summary.totalsByCurrency.RM.estimatedEligibleNetIncome, 880);
   });
 
   console.log(`\nALL ${passed} OPPORTUNITY ENGINE TESTS PASSED!\n`);
