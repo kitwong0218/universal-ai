@@ -16,7 +16,7 @@ import { activeTaskAbortControllers } from "../server/agents/collaborative.ts";
 import { localMemoryRepository } from "../src/services/memoryStore.ts";
 import { loadCollaborativePlans, loadPlans } from "../src/services/taskStore.ts";
 
-const BASE_URL = "http://localhost:3000";
+const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3000";
 
 function extractCookie(setCookieHeader: string | null): string {
   if (!setCookieHeader) return "";

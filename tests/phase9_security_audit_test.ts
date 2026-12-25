@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { MockAgent } from "undici";
 import { createSessionManager, resolveSessionSigningKey } from "../server/sessionSecurity.ts";
+import { isGeminiTestMockEnabled } from "../server/testGeminiMock.ts";
 import { assertSafeExternalUrl, isBlockedIpAddress } from "../server/security.ts";
 import { callExternalApi, createSafeUndiciAgent } from "../server/tools/externalApi.ts";
 import {
@@ -1119,6 +1120,84 @@ async function main() {
         leaks.length === 0,
         leaks.join("; ")
       );
+    }
+
+    // -----------------------------------------------------------------
+    // 18. CI Mock Gemini Adapter Isolation & Boundary Checks
+    // -----------------------------------------------------------------
+    console.log("\n--- 18. CI Mock Gemini 适配器隔离与权限边界检查 ---");
+    {
+      const prevMockFlag = process.env.UNIVERSAL_AI_MOCK_GEMINI;
+      const prevMockDelay = process.env.UNIVERSAL_AI_MOCK_GEMINI_DELAY_MS;
+      const prevGemKey = process.env.GEMINI_API_KEY;
+      try {
+        delete process.env.UNIVERSAL_AI_MOCK_GEMINI;
+        assert(
+          "18.1 默认未设置 UNIVERSAL_AI_MOCK_GEMINI 时，Mock 适配器保持关闭",
+          isGeminiTestMockEnabled() === false
+        );
+
+        process.env.UNIVERSAL_AI_MOCK_GEMINI = "1";
+        process.env.UNIVERSAL_AI_MOCK_GEMINI_DELAY_MS = "0";
+        delete process.env.GEMINI_API_KEY;
+
+        const mockResearchRes = await runOrchestrator({
+          agentId: "research",
+          model: "gemini-3.5-flash-lite",
+          prompt: "请调用 execute_javascript 计算 2+2，无权则返回 NO_CODE_TOOL",
+          toolToggles: {
+            search: false,
+            codeExecution: true,
+            memory: false,
+            externalApis: true,
+          },
+          externalTools: [
+            {
+              id: "mock-probe",
+              name: "probe",
+              description: "probe",
+              method: "GET",
+              url: "https://example.com",
+              enabled: true,
+            },
+          ],
+        });
+
+        assert(
+          "18.2 Mock Gemini 模式下无需 GEMINI_API_KEY 也可运行，且 research Agent 提权仍被严格拦截",
+          mockResearchRes.reply.includes("NO_CODE_TOOL") &&
+            !mockResearchRes.trace.some((t) =>
+              t.label.includes("execute_javascript") || t.label.includes("ext_api_")
+            ),
+          `reply=${mockResearchRes.reply.slice(0, 80)}`
+        );
+
+        let overrideCalled = false;
+        const overrideRes = await runOrchestrator({
+          agentId: "orchestrator",
+          model: "gemini-3.5-flash-lite",
+          prompt: "override test",
+          geminiClientOverride: {
+            interactions: {
+              create: async () => {
+                overrideCalled = true;
+                return { output_text: "EXPLICIT_OVERRIDE_OK", steps: [] };
+              },
+            },
+          },
+        });
+        assert(
+          "18.3 显式 geminiClientOverride 优先级高于 UNIVERSAL_AI_MOCK_GEMINI",
+          overrideCalled && overrideRes.reply === "EXPLICIT_OVERRIDE_OK"
+        );
+      } finally {
+        if (prevMockFlag === undefined) delete process.env.UNIVERSAL_AI_MOCK_GEMINI;
+        else process.env.UNIVERSAL_AI_MOCK_GEMINI = prevMockFlag;
+        if (prevMockDelay === undefined) delete process.env.UNIVERSAL_AI_MOCK_GEMINI_DELAY_MS;
+        else process.env.UNIVERSAL_AI_MOCK_GEMINI_DELAY_MS = prevMockDelay;
+        if (prevGemKey === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevGemKey;
+      }
     }
   } finally {
     resetConfirmationQueueForTests();

@@ -20,7 +20,7 @@ import {
   workflowSessionOwnership,
 } from "../server/agents/collaborative.ts";
 
-const BASE_URL = "http://localhost:3000";
+const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3000";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function extractCookie(setCookieHeader: string | null): string {
@@ -547,19 +547,23 @@ async function runP1Tests() {
   const restartPort = 3198;
   const restartSecret = "P1-Server-Restart-Test-Session-Secret-Key-1234567890";
   const restartStorePath = path.join(os.tmpdir(), `uai-p1-restart-store-${Date.now()}.json`);
-  const spawnTestServer = () =>
-    spawn(process.execPath, ["--import", "tsx", "server.ts"], {
+  const spawnTestServer = () => {
+    const childEnv: Record<string, string | undefined> = {
+      ...process.env,
+      NODE_ENV: "production",
+      DISABLE_HMR: "true",
+      PORT: String(restartPort),
+      SESSION_SECRET: restartSecret,
+      WORKFLOW_OWNERSHIP_STORE_PATH: restartStorePath,
+      UNIVERSAL_AI_MOCK_GEMINI: "1",
+    };
+    delete childEnv.GEMINI_API_KEY;
+    return spawn(process.execPath, ["--import", "tsx", "server.ts"], {
       cwd: process.cwd(),
-      env: {
-        ...process.env,
-        NODE_ENV: "production",
-        DISABLE_HMR: "true",
-        PORT: String(restartPort),
-        SESSION_SECRET: restartSecret,
-        WORKFLOW_OWNERSHIP_STORE_PATH: restartStorePath,
-      },
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
+  };
 
   const waitServerReady = async (url: string) => {
     for (let i = 0; i < 40; i++) {

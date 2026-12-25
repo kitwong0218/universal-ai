@@ -41,11 +41,12 @@ jobs:
       - name: Production build
         run: npm run build
 
-      - name: Run live HTTP security integration tests
+      - name: Run live HTTP security integration tests (deterministic mock Gemini adapter)
         env:
           PORT: "3000"
           HOST: "127.0.0.1"
           NODE_ENV: "production"
+          UNIVERSAL_AI_MOCK_GEMINI: "1"
         run: |
           export SESSION_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
           npm run start > /tmp/uai-ci-server.log 2>&1 &
@@ -59,3 +60,10 @@ jobs:
           done
           curl -sf http://127.0.0.1:3000/api/health > /dev/null
           npm run test:integration
+
+      - name: Run standalone real Gemini connectivity test (only when secret is configured)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          UNIVERSAL_AI_MOCK_GEMINI: "0"
+        if: env.GEMINI_API_KEY != ''
+        run: npm run test:gemini:live

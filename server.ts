@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_MODEL, FREE_MODELS, formatGeminiError, isAbortLikeError, isGeminiConfigured } from "./server/gemini.ts";
 import { DEFAULT_FALLBACK_ORDER, getModelCatalog } from "./server/llmProvider.ts";
+import { isGeminiTestMockEnabled } from "./server/testGeminiMock.ts";
 import { getPublicAgentRegistry } from "./server/agents/registry.ts";
 import { executeConfirmedStewardAction, runOrchestrator } from "./server/agents/orchestrator.ts";
 import { decomposeTaskGoal, executePlanStep } from "./server/agents/planner.ts";
@@ -270,6 +271,7 @@ async function startServer() {
       authModel: "anonymous_hmac_session",
       isAuthenticatedUser: false,
       geminiConfigured: isGeminiConfigured(),
+      geminiMockMode: isGeminiTestMockEnabled(),
       defaultModel: DEFAULT_MODEL,
       availableModels: FREE_MODELS,
       defaultFallbackOrder: DEFAULT_FALLBACK_ORDER,
@@ -1058,6 +1060,11 @@ async function startServer() {
 
   let maintenanceTimer: NodeJS.Timeout | null = null;
   const httpServer = app.listen(PORT, HOST, () => {
+    if (isGeminiTestMockEnabled()) {
+      console.warn(
+        "[security-notice] UNIVERSAL_AI_MOCK_GEMINI=1 已启用：未显式注入客户端的 Gemini 请求将使用本地确定性测试适配器（仅限 CI/自动化测试）。"
+      );
+    }
     writeAppLog("INFO", "server", `Universal AI server started at http://${HOST}:${PORT}`);
     console.log(`Universal AI server running at http://${HOST}:${PORT}`);
     runMaintenance();

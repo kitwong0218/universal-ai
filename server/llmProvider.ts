@@ -9,6 +9,7 @@ import {
   type FreeModelId,
 } from "./gemini.ts";
 import { sanitizeString } from "./security.ts";
+import { getDeterministicMockGeminiClient, isGeminiTestMockEnabled } from "./testGeminiMock.ts";
 import { recordModelUsage } from "./tools/usageQuota.ts";
 
 export type ModelProviderId = "gemini" | "ollama" | "openai_compat";
@@ -655,7 +656,9 @@ export async function generateWithFallback(
 
     try {
       if (candidate.provider === "gemini") {
-        const ai = params.geminiClientOverride ?? getGeminiClient();
+        const ai =
+          params.geminiClientOverride ??
+          (isGeminiTestMockEnabled() ? getDeterministicMockGeminiClient() : getGeminiClient());
         const requestPayload = {
           model: candidate.modelName,
           input: params.input as never,
