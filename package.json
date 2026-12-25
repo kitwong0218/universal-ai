@@ -11,12 +11,14 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test:opportunity": "tsx tests/opportunityEngine_test.ts",
+    "test:sandbox": "tsx tests/p0_1_sandbox_escape_test.ts",
+    "test:dag-evidence": "tsx tests/phase1_5_dag_evidence_test.ts",
     "test:security": "tsx tests/phase9_security_audit_test.ts",
     "test:security:round2": "tsx tests/phase10_round2_remediation_test.ts",
     "test:security:round3": "tsx tests/phase11_round3_audit_test.ts",
     "test:security:round4": "tsx tests/phase12_final_remediation_test.ts",
     "test:integration": "tsx tests/phase4_security_test.ts && tsx tests/phase4_p1_test.ts && tsx tests/phase4_p1_reliability_test.ts && npm run test:security:round2 && npm run test:security:round3 && npm run test:security:round4",
-    "test:all": "npm run test:opportunity && npm run test:security && tsx tests/phase5_fallback_test.ts && tsx tests/phase6_steward_test.ts && tsx tests/phase7_hardening_test.ts && tsx tests/phase8_lingxi_test.ts",
+    "test:all": "npm run test:opportunity && npm run test:sandbox && npm run test:dag-evidence && npm run test:security && tsx tests/phase5_fallback_test.ts && tsx tests/phase6_steward_test.ts && tsx tests/phase7_hardening_test.ts && tsx tests/phase8_lingxi_test.ts",
     "test:gemini:live": "tsx tests/gemini_live_connectivity_test.ts"
   },
   "dependencies": {

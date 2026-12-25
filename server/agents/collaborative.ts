@@ -8,7 +8,7 @@ import {
   isAbortLikeError,
 } from "../gemini.ts";
 import { generateWithFallback, type FallbackConfig } from "../llmProvider.ts";
-import { sanitizeString } from "../security.ts";
+import { isBlockedIpAddress, sanitizeString } from "../security.ts";
 import { getAgentById, type AgentId } from "./registry.ts";
 import { runOrchestrator, type MemoryItemPayload } from "./orchestrator.ts";
 import type { ExternalToolConfig } from "../tools/definitions.ts";
@@ -437,15 +437,77 @@ export function cancelAllActiveTasksOnShutdown(): number {
   return count;
 }
 
+export interface DagValidationResult {
+  valid: boolean;
+  cycle?: string[];
+  duplicateTaskIds?: string[];
+  missingDependencies?: Array<{ taskId: string; missingDependsOn: string }>;
+  error?: string;
+}
+
 /**
- * Validates DAG for cycles and self-dependencies using DFS.
+ * Validates DAG integrity: rejects blank/invalid taskIds, duplicate taskIds,
+ * missing/non-existent dependsOn references, self-dependencies, and cycles.
  */
 export function checkDagCycles(
   tasks: Array<{ taskId: string; dependsOn: string[] }>
-): { valid: boolean; cycle?: string[]; error?: string } {
+): DagValidationResult {
+  if (!Array.isArray(tasks)) {
+    return {
+      valid: false,
+      error: "DAG 任务列表必须是数组。",
+    };
+  }
+
   const taskMap = new Map<string, string[]>();
+  const duplicateSet = new Set<string>();
+
   for (const t of tasks) {
-    taskMap.set(t.taskId, Array.isArray(t.dependsOn) ? t.dependsOn : []);
+    if (!t || typeof t !== "object") {
+      return {
+        valid: false,
+        error: "DAG 中包含无效的任务对象。",
+      };
+    }
+    const rawId = typeof t.taskId === "string" ? t.taskId.trim() : "";
+    if (!rawId) {
+      return {
+        valid: false,
+        error: "检测到空的或非法的 taskId。",
+      };
+    }
+    if (taskMap.has(rawId)) {
+      duplicateSet.add(rawId);
+      continue;
+    }
+    const rawDeps = t.dependsOn;
+    if (rawDeps !== undefined && !Array.isArray(rawDeps)) {
+      return {
+        valid: false,
+        error: `任务 [${rawId}] 的 dependsOn 必须是数组。`,
+      };
+    }
+    const normalizedDeps: string[] = [];
+    for (const d of Array.isArray(rawDeps) ? rawDeps : []) {
+      const depId = typeof d === "string" ? d.trim() : "";
+      if (!depId) {
+        return {
+          valid: false,
+          error: `任务 [${rawId}] 的 dependsOn 包含空的或非法的任务 ID。`,
+        };
+      }
+      normalizedDeps.push(depId);
+    }
+    taskMap.set(rawId, normalizedDeps);
+  }
+
+  if (duplicateSet.size > 0) {
+    const duplicateTaskIds = Array.from(duplicateSet);
+    return {
+      valid: false,
+      duplicateTaskIds,
+      error: `检测到重复的 taskId: ${duplicateTaskIds.join(", ")}`,
+    };
   }
 
   // Check self-dependency
@@ -459,6 +521,27 @@ export function checkDagCycles(
     }
   }
 
+  // Check missing/unknown dependsOn references (strictly reject)
+  const missingDependencies: Array<{ taskId: string; missingDependsOn: string }> = [];
+  for (const [id, deps] of taskMap.entries()) {
+    for (const dep of deps) {
+      if (!taskMap.has(dep)) {
+        missingDependencies.push({ taskId: id, missingDependsOn: dep });
+      }
+    }
+  }
+  if (missingDependencies.length > 0) {
+    const summary = missingDependencies
+      .slice(0, 6)
+      .map((m) => `${m.taskId} -> ${m.missingDependsOn}`)
+      .join(", ");
+    return {
+      valid: false,
+      missingDependencies,
+      error: `检测到不存在的前置依赖 taskId 引用: ${summary}`,
+    };
+  }
+
   // DFS cycle detection
   const visited = new Map<string, "visiting" | "visited">();
   const path: string[] = [];
@@ -469,9 +552,6 @@ export function checkDagCycles(
 
     const deps = taskMap.get(curr) ?? [];
     for (const dep of deps) {
-      if (!taskMap.has(dep)) {
-        continue;
-      }
       const state = visited.get(dep);
       if (state === "visiting") {
         const cycleStartIdx = path.indexOf(dep);
@@ -504,35 +584,192 @@ export function checkDagCycles(
   return { valid: true };
 }
 
+const UNTRUSTED_HOST_SUFFIXES = [".local", ".localhost", ".internal", ".onion"];
+const BLOCKED_CITATION_HOSTS = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata",
+  "metadata.google.internal",
+  "instance-data",
+]);
+const EVIDENCE_STOPWORDS = new Set([
+  "http", "https", "www", "com", "org", "net", "edu", "gov", "html", "htm", "index",
+  "the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "have",
+  "has", "had", "not", "but", "about", "into", "over", "after", "more", "than",
+  "关于", "研究", "报告", "分析", "结果", "内容", "信息", "数据", "根据", "显示", "表明",
+  "已经", "可以", "进行", "通过", "以及", "相关", "情况", "说明", "总结", "建议",
+]);
+const INSUFFICIENT_OUTPUT_RE =
+  /(资料不足|未检索到|信息缺失|数据不足|无法验证|无法确认|未能验证|未能核实|未找到可靠来源|暂无可靠来源)/;
+const CODING_FAILURE_OUTPUT_RE =
+  /(未执行|无法运行|未能运行|测试失败|执行失败|编译失败|运行报错|语法错误)/;
+const TOOL_ERROR_DETAIL_RE =
+  /(Execution failed|SyntaxError|TypeError|ReferenceError|RangeError|执行出错|执行失败|安全拦截|权限越权|脚本执行超时|无法解析|SANDBOX_ISOLATION_UNAVAILABLE)/i;
+
+function isCrediblePublicSourceUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!host || !host.includes(".") && !host.includes(":")) return false;
+  if (
+    BLOCKED_CITATION_HOSTS.has(host) ||
+    UNTRUSTED_HOST_SUFFIXES.some((s) => host.endsWith(s))
+  ) {
+    return false;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":")) {
+    if (isBlockedIpAddress(host)) return false;
+  }
+  return true;
+}
+
+function extractEvidenceTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const lower = String(text || "").toLowerCase();
+  // ASCII words (length >= 3)
+  const asciiMatches = lower.match(/[a-z0-9]{3,}/g) ?? [];
+  for (const w of asciiMatches) {
+    if (!EVIDENCE_STOPWORDS.has(w)) tokens.add(w);
+  }
+  // CJK contiguous runs -> bigrams (length 2)
+  const cjkRuns = lower.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of cjkRuns) {
+    if (run.length === 2) {
+      if (!EVIDENCE_STOPWORDS.has(run)) tokens.add(run);
+    } else {
+      for (let i = 0; i <= run.length - 2; i++) {
+        const bg = run.slice(i, i + 2);
+        if (!EVIDENCE_STOPWORDS.has(bg)) tokens.add(bg);
+      }
+    }
+  }
+  return tokens;
+}
+
+function extractNormalizedNumbers(text: string): Set<string> {
+  const out = new Set<string>();
+  const cleaned = String(text || "").replace(/(\d),(?=\d{3}\b)/g, "$1");
+  const matches = cleaned.match(/-?\d+(?:\.\d+)?/g) ?? [];
+  for (const m of matches) {
+    const num = Number(m);
+    if (Number.isFinite(num)) {
+      out.add(String(num));
+    }
+  }
+  return out;
+}
+
 /**
- * Extracts and tags verification attributes based on agent role and output evidence.
+ * Extracts and tags verification attributes strictly grounded in authentic tool traces,
+ * source credibility, and evidence-to-conclusion correspondence.
  */
 export function extractVerification(
   agentId: AgentId,
   output: string,
-  trace: Array<{ kind?: string; label?: string; status?: string }> = [],
-  citations: Array<{ url: string; title?: string }> = []
+  trace: Array<{ kind?: string; label?: string; status?: string; detail?: string }> = [],
+  citations: Array<{ url: string; title?: string; snippet?: string }> = []
 ): TaskVerification {
+  const safeOutput = String(output || "").trim();
+
   if (agentId === "research") {
-    const validCitations = citations
-      .map((c) => c.url)
-      .filter((u) => typeof u === "string" && /^https?:\/\//i.test(u));
-    if (validCitations.length > 0) {
+    if (!safeOutput || INSUFFICIENT_OUTPUT_RE.test(safeOutput)) {
       return {
-        status: "verified",
-        notes: `已核实真实联网检索证据（来自工具 citations），包含 ${validCitations.length} 处来源引用。`,
-        citations: Array.from(new Set(validCitations)).slice(0, 8),
+        status: "unverified",
+        notes: "研究输出为空或明确指出资料不足/无法验证，已标记为 unverified。",
+        citations: [],
       };
     }
+
+    const searchTraceItems = trace.filter(
+      (step) =>
+        (step.kind === "search" || step.kind === "tool_result") &&
+        step.status === "ok" &&
+        /(联网检索|网页正文|外部 API|search|web_reader)/i.test(String(step.label ?? ""))
+    );
+    const hasSearchError = trace.some(
+      (step) =>
+        (step.kind === "search" || step.kind === "tool_result") &&
+        step.status === "error" &&
+        /(联网检索|网页正文|外部 API|search|web_reader)/i.test(String(step.label ?? ""))
+    );
+
+    if (searchTraceItems.length === 0) {
+      return {
+        status: "unverified",
+        notes: "未检测到真实的联网检索/网页提取成功轨迹，仅凭 URL 列表不可标记为已核验。",
+        citations: [],
+      };
+    }
+
+    const credibleCitations = citations.filter((c) => {
+      if (!c || typeof c.url !== "string" || !isCrediblePublicSourceUrl(c.url)) return false;
+      const title = typeof c.title === "string" ? c.title.trim() : "";
+      const snippet = typeof c.snippet === "string" ? c.snippet.trim() : "";
+      const traceMentionsSource = searchTraceItems.some((step) => {
+        const detail = String(step.detail ?? "");
+        return detail.includes(c.url) || (title.length >= 2 && detail.includes(title));
+      });
+      // Reject bare URLs with no meaningful title/snippet and no matching trace detail
+      const hasDescriptiveTitle = title.length >= 2 && title !== c.url.trim();
+      return hasDescriptiveTitle || snippet.length >= 6 || traceMentionsSource;
+    });
+
+    if (credibleCitations.length === 0) {
+      return {
+        status: "unverified",
+        notes: "引用来源未通过公网真实性与描述完整性校验（拒绝仅凭裸 HTTP/HTTPS URL、私有/本地地址或无标题来源标记 verified）。",
+        citations: [],
+      };
+    }
+
+    const evidenceCorpus = [
+      ...credibleCitations.map((c) => `${c.title ?? ""} ${c.snippet ?? ""}`),
+      ...searchTraceItems.map((s) => String(s.detail ?? "")),
+    ].join(" ");
+    const evidenceTokens = extractEvidenceTokens(evidenceCorpus);
+    const outputTokens = extractEvidenceTokens(safeOutput);
+    let overlapCount = 0;
+    for (const tok of evidenceTokens) {
+      if (outputTokens.has(tok)) {
+        overlapCount += 1;
+        if (overlapCount >= 2) break;
+      }
+    }
+
+    if (overlapCount === 0) {
+      return {
+        status: "unverified",
+        notes: "来源 URL 虽存在但证据标题/摘要与研究结论之间无关键词对应关系，无法核验相关性，已标记为 unverified。",
+        citations: Array.from(new Set(credibleCitations.map((c) => c.url))).slice(0, 8),
+      };
+    }
+
+    if (hasSearchError) {
+      return {
+        status: "unverified",
+        notes: "联网检索轨迹中存在失败项，部分来源未能完整核验，已标记为 unverified。",
+        citations: Array.from(new Set(credibleCitations.map((c) => c.url))).slice(0, 8),
+      };
+    }
+
     return {
-      status: "unverified",
-      notes: "未检测到真实的联网检索工具引用（citations），仅凭正文文本链接不可标记为已核验。",
-      citations: [],
+      status: "verified",
+      notes: `已核实真实联网检索轨迹、公网来源真实性及证据与结论对应关系，包含 ${credibleCitations.length} 处有效来源引用。`,
+      citations: Array.from(new Set(credibleCitations.map((c) => c.url))).slice(0, 8),
     };
   }
 
   if (agentId === "coding") {
-    const hasRealSandboxRun = trace.some(
+    const okSandboxRuns = trace.filter(
       (step) =>
         step.kind === "tool_result" &&
         step.status === "ok" &&
@@ -545,72 +782,176 @@ export function extractVerification(
         /(沙箱|代码执行|execute_javascript)/i.test(String(step.label ?? ""))
     );
 
-    if (hasRealSandboxRun && !hasSandboxError) {
+    if (hasSandboxError) {
       return {
-        status: "verified",
-        notes: "已核验真实工具轨迹中的沙箱执行成功记录。",
-        hasCodeExecution: true,
-        testsPassed: true,
+        status: "unverified",
+        notes: "沙箱执行轨迹存在错误，未通过验证。",
+        hasCodeExecution: false,
+        testsPassed: false,
       };
     }
+
+    if (okSandboxRuns.length === 0) {
+      return {
+        status: "unverified",
+        notes: "工具执行轨迹中未检测到真实沙箱运行记录，拒绝仅凭文本代码块标记为已验证。",
+        hasCodeExecution: false,
+        testsPassed: false,
+      };
+    }
+
+    // Verify sandbox execution detail carries real output evidence and no hidden error markers
+    const hasValidSandboxEvidence = okSandboxRuns.some((step) => {
+      const detail = typeof step.detail === "string" ? step.detail.trim() : "";
+      if (!detail) return false;
+      if (TOOL_ERROR_DETAIL_RE.test(detail)) return false;
+      return /(return:|stdout:|\d|true|false|\{|\[)/i.test(detail);
+    });
+
+    if (!hasValidSandboxEvidence) {
+      return {
+        status: "unverified",
+        notes: "沙箱轨迹缺少真实执行输出证据或包含异常信息，拒绝标记为已验证。",
+        hasCodeExecution: false,
+        testsPassed: false,
+      };
+    }
+
+    if (!safeOutput || CODING_FAILURE_OUTPUT_RE.test(safeOutput)) {
+      return {
+        status: "unverified",
+        notes: "编程结论为空或声明代码/测试未成功执行，与验证要求不符。",
+        hasCodeExecution: true,
+        testsPassed: false,
+      };
+    }
+
     return {
-      status: "unverified",
-      notes: hasSandboxError
-        ? "沙箱执行轨迹存在错误，未通过验证。"
-        : "工具执行轨迹中未检测到真实沙箱运行记录，拒绝仅凭文本代码块标记为已验证。",
-      hasCodeExecution: false,
-      testsPassed: false,
+      status: "verified",
+      notes: "已核验真实工具轨迹中的沙箱执行成功记录与有效输出证据。",
+      hasCodeExecution: true,
+      testsPassed: true,
     };
   }
 
   if (agentId === "data") {
     const hasNaNorDivZero =
-      output.includes("NaN") || output.includes("Infinity") || output.includes("除以零错误");
+      safeOutput.includes("NaN") ||
+      safeOutput.includes("Infinity") ||
+      safeOutput.includes("除以零") ||
+      /division by zero/i.test(safeOutput);
     if (hasNaNorDivZero) {
       return {
         status: "disputed",
-        notes: "计算结果中包含 NaN 或除以零异常，存在数值争议。",
+        notes: "计算结果中包含 NaN、Infinity 或除以零异常，存在数值争议。",
       };
     }
-    const hasRealCalcRun = trace.some(
+
+    const okCalcRuns = trace.filter(
       (step) =>
         step.kind === "tool_result" &&
         step.status === "ok" &&
         /(沙箱|代码执行|execute_javascript|外部 API)/i.test(String(step.label ?? ""))
     );
-    if (hasRealCalcRun) {
+    const hasCalcError = trace.some(
+      (step) =>
+        step.kind === "tool_result" &&
+        step.status === "error" &&
+        /(沙箱|代码执行|execute_javascript|外部 API)/i.test(String(step.label ?? ""))
+    );
+
+    if (hasCalcError) {
       return {
-        status: "verified",
-        notes: "已核验真实沙箱/数据工具执行轨迹且无异常数值。",
+        status: "unverified",
+        notes: "计算工具执行轨迹存在错误，未通过验证。",
       };
     }
+
+    if (okCalcRuns.length === 0) {
+      return {
+        status: "unverified",
+        notes: "未检测到真实计算工具执行轨迹，拒绝仅凭正文中包含数字标记为已核验。",
+      };
+    }
+
+    const validCalcRuns = okCalcRuns.filter((step) => {
+      const detail = typeof step.detail === "string" ? step.detail.trim() : "";
+      if (!detail || TOOL_ERROR_DETAIL_RE.test(detail)) return false;
+      return /\d/.test(detail);
+    });
+
+    if (validCalcRuns.length === 0) {
+      return {
+        status: "unverified",
+        notes: "计算工具轨迹缺少真实数值计算输出证据或包含异常标记，已标记为 unverified。",
+      };
+    }
+
+    if (!safeOutput || INSUFFICIENT_OUTPUT_RE.test(safeOutput)) {
+      return {
+        status: "unverified",
+        notes: "数据分析输出为空或明确指出数据不足/无法验证，已标记为 unverified。",
+      };
+    }
+
+    const calcNumbers = extractNormalizedNumbers(validCalcRuns.map((r) => String(r.detail ?? "")).join(" "));
+    const outputNumbers = extractNormalizedNumbers(safeOutput);
+    if (outputNumbers.size > 0 && calcNumbers.size > 0) {
+      let hasMatchingNum = false;
+      for (const n of outputNumbers) {
+        if (calcNumbers.has(n)) {
+          hasMatchingNum = true;
+          break;
+        }
+      }
+      if (!hasMatchingNum) {
+        return {
+          status: "unverified",
+          notes: "数据分析结论中的数值与工具真实计算输出无对应匹配，已标记为 unverified。",
+        };
+      }
+    }
+
     return {
-      status: "unverified",
-      notes: "未检测到真实计算工具执行轨迹，拒绝仅凭正文中包含数字标记为已核验。",
+      status: "verified",
+      notes: "已核验真实沙箱/数据工具执行轨迹、无异常数值且结果与计算证据对应。",
     };
   }
 
   if (agentId === "executor") {
-    const hasRealApiOk = trace.some(
+    const okApiRuns = trace.filter(
       (step) =>
         step.kind === "tool_result" &&
         step.status === "ok" &&
         /(外部|API|HTTP|工作区|定时|技能)/i.test(String(step.label ?? ""))
     );
+    const hasApiError = trace.some(
+      (step) =>
+        step.kind === "tool_result" &&
+        step.status === "error" &&
+        /(外部|API|HTTP|工作区|定时|技能)/i.test(String(step.label ?? ""))
+    );
+    const verified = okApiRuns.length > 0 && !hasApiError;
     return {
-      status: hasRealApiOk ? "verified" : "unverified",
-      notes: hasRealApiOk
+      status: verified ? "verified" : "unverified",
+      notes: verified
         ? "已核验真实工具执行轨迹并得到成功响应。"
-        : "工具执行轨迹中未检测到成功执行的外部调用记录，拒绝仅凭文本关键词标记为已验证。",
+        : hasApiError
+          ? "外部工具执行轨迹存在失败/拦截记录，已标记为 unverified。"
+          : "工具执行轨迹中未检测到成功执行的外部调用记录，拒绝仅凭文本关键词标记为已验证。",
     };
   }
 
-  const hasAnyRealToolOk = trace.some((step) => step.kind === "tool_result" && step.status === "ok");
+  const okAnyTools = trace.filter((step) => step.kind === "tool_result" && step.status === "ok");
+  const hasToolErr = trace.some((step) => step.kind === "tool_result" && step.status === "error");
+  const hasAnyRealToolOk = okAnyTools.length > 0 && !hasToolErr && Boolean(safeOutput);
   return {
     status: hasAnyRealToolOk ? "verified" : "unverified",
     notes: hasAnyRealToolOk
       ? "主协调任务已结合真实工具轨迹完成。"
-      : "主协调任务仅生成综合文本（未附带工具实测证据），标记为待核实。",
+      : hasToolErr
+        ? "主协调任务工具轨迹包含失败记录，已标记为 unverified。"
+        : "主协调任务仅生成综合文本（未附带工具实测证据），标记为待核实。",
   };
 }
 
@@ -820,14 +1161,28 @@ export async function decomposeCollaborativeTasks(params: {
     };
   });
 
-  // Verify DAG immediately
+  // Strip unknown/non-existent dependsOn references generated by the model before strict DAG check
+  const knownTaskIds = new Set(tasks.map((t) => t.taskId));
+  for (const t of tasks) {
+    t.dependsOn = t.dependsOn.filter((d) => knownTaskIds.has(d) && d !== t.taskId);
+  }
+
+  // Verify DAG integrity immediately (duplicates, missing refs, self-deps, cycles)
   const dagCheck = checkDagCycles(tasks);
   if (!dagCheck.valid) {
-    // Break cycle by resetting dependencies of offending tasks
-    for (const t of tasks) {
-      if (dagCheck.cycle?.includes(t.taskId)) {
-        t.dependsOn = [];
+    if (dagCheck.cycle && dagCheck.cycle.length > 0) {
+      // Break model-generated cycle by resetting dependencies of offending tasks, then re-verify strictly
+      for (const t of tasks) {
+        if (dagCheck.cycle.includes(t.taskId)) {
+          t.dependsOn = [];
+        }
       }
+      const recheck = checkDagCycles(tasks);
+      if (!recheck.valid) {
+        throw new Error(recheck.error || "协作计划 DAG 完整性校验失败。");
+      }
+    } else {
+      throw new Error(dagCheck.error || "协作计划 DAG 完整性校验失败。");
     }
   }
 
@@ -1269,14 +1624,15 @@ export async function evaluateDynamicReplanning(params: {
       };
     });
 
-    // Check DAG cycle with existing tasks + new tasks
+    // Check full DAG integrity with existing tasks + new tasks (reject invalid refs/duplicates/cycles)
     const allCombined = [...params.tasks, ...newTasks];
     const dagCheck = checkDagCycles(allCombined);
     if (!dagCheck.valid) {
-      // Clear circular dependency
-      for (const nt of newTasks) {
-        nt.dependsOn = [];
-      }
+      return {
+        needsNewTasks: false,
+        reason: `动态重规划生成的子任务未通过 DAG 完整性校验（${dagCheck.error || "依赖非法"}），已拒绝追加。`,
+        newTasks: [],
+      };
     }
 
     return {

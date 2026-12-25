@@ -39,6 +39,12 @@ jobs:
       - name: Run Opportunity Engine tests
         run: npm run test:opportunity
 
+      - name: Run P0-1 sandbox escape & permission tests
+        run: npm run test:sandbox
+
+      - name: Run Phase 1.5 DAG & evidence verification tests
+        run: npm run test:dag-evidence
+
       - name: Run 17-category security regression tests
         run: npm run test:security
 

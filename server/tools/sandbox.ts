@@ -118,6 +118,12 @@ export function buildSandboxNodeArgs(
   ];
 
   if (permFlag) {
+    // Node.js splits --allow-fs-read values on commas; fail closed on commas/control chars while allowing spaces.
+    if (/[,\n\r\0]/.test(scriptPath)) {
+      throw new Error(
+        "SANDBOX_PATH_INVALID: 沙箱脚本路径包含非法分隔符（逗号或控制字符），已按安全策略拒绝执行（fail-closed）。"
+      );
+    }
     return [
       permFlag,
       `--allow-fs-read=${scriptPath}`,
@@ -899,6 +905,17 @@ if (__userScript) {
             returnValue: "",
             durationMs,
             error: stderrData.trim().slice(0, 1000) || `沙箱进程异常退出（退出码：${codeSign}）。`,
+          });
+          return;
+        }
+
+        if (codeSign === 0 && !stdoutData.trim()) {
+          safeResolve({
+            success: false,
+            stdout: [],
+            returnValue: "",
+            durationMs,
+            error: stderrData.trim().slice(0, 1000) || "沙箱脚本未返回结果（可能存在永不完成的异步 Promise），已安全退出。",
           });
           return;
         }

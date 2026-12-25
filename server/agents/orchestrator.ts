@@ -5,7 +5,7 @@ import {
   type FallbackConfig,
 } from "../llmProvider.ts";
 import type { Dispatcher } from "undici";
-import { sanitizeString } from "../security.ts";
+import { isBlockedIpAddress, sanitizeString } from "../security.ts";
 import { buildBuiltinTools, resolveExternalToolPolicy, type ExternalToolConfig } from "../tools/definitions.ts";
 import { callExternalApi } from "../tools/externalApi.ts";
 import {
@@ -183,7 +183,27 @@ const MAX_TOOL_ROUNDS = 4;
 function isSafeHttpUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (
+      !host ||
+      host === "localhost" ||
+      host === "localhost.localdomain" ||
+      host === "metadata.google.internal" ||
+      host === "metadata" ||
+      host === "instance-data" ||
+      host.endsWith(".local") ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".internal") ||
+      host.endsWith(".onion")
+    ) {
+      return false;
+    }
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":")) {
+      if (isBlockedIpAddress(host)) return false;
+    }
+    return true;
   } catch {
     return false;
   }

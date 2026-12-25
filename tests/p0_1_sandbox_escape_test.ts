@@ -487,6 +487,104 @@ async function main() {
     .filter((f) => f.startsWith("uai-sandbox-") && !initialTmpDirs.includes(f));
   check("5.6 Zero leaked temporary sandbox directories", remainingTmpDirs.length === 0, remainingTmpDirs.join(","));
 
+  // 6. Real Node.js Permission negative enforcement & edge cases
+  console.log("\n--- 6. Real Node.js Permission Negative Enforcement & Edge Cases ---");
+  const permProbeDir = fs.mkdtempSync(path.join(os.tmpdir(), "uai-perm-neg-"));
+  const permProbeScript = path.join(permProbeDir, "probe.js");
+  const writeTarget = path.join(permProbeDir, "should-not-exist.txt");
+  fs.writeFileSync(
+    permProbeScript,
+    `
+const fs = require("node:fs");
+const cp = require("node:child_process");
+const wt = require("node:worker_threads");
+const out = {
+  nodeVersion: process.version,
+  addonsAllowed: Boolean(process.permission && process.permission.has("addons")),
+  netPermFlag: Boolean(process.permission && process.permission.has("net")),
+};
+for (const [k, fn] of [
+  ["read_self", () => fs.readFileSync(${JSON.stringify(permProbeScript)}, "utf8").length > 0],
+  ["read_passwd", () => fs.readFileSync("/etc/passwd", "utf8")],
+  ["write_tmp", () => fs.writeFileSync(${JSON.stringify(writeTarget)}, "forbidden")],
+  ["spawn_child", () => cp.spawnSync("echo", ["forbidden"])],
+  ["worker", () => new wt.Worker("1", { eval: true })],
+]) {
+  try {
+    out[k] = { ok: true, val: String(fn()).slice(0, 40) };
+  } catch (e) {
+    out[k] = { ok: false, code: e && e.code, perm: e && e.permission };
+  }
+}
+console.log(JSON.stringify(out));
+`,
+    { mode: 0o600 }
+  );
+  try {
+    const probeArgs = buildSandboxNodeArgs(permProbeScript);
+    const probeProc = spawnSync(process.execPath, probeArgs, {
+      env: Object.create(null),
+      encoding: "utf-8",
+      timeout: 5000,
+    });
+    const probeData = JSON.parse((probeProc.stdout || "").trim() || "{}");
+    check(
+      "6.1 Real Node Permission allows only script read and throws ERR_ACCESS_DENIED on fs.read/fs.write/child_process/worker_threads/addons",
+      probeProc.status === 0 &&
+        probeData.read_self?.ok === true &&
+        probeData.read_passwd?.ok === false &&
+        probeData.read_passwd?.code === "ERR_ACCESS_DENIED" &&
+        probeData.read_passwd?.perm === "FileSystemRead" &&
+        probeData.write_tmp?.ok === false &&
+        probeData.write_tmp?.code === "ERR_ACCESS_DENIED" &&
+        probeData.write_tmp?.perm === "FileSystemWrite" &&
+        probeData.spawn_child?.ok === false &&
+        probeData.spawn_child?.code === "ERR_ACCESS_DENIED" &&
+        probeData.spawn_child?.perm === "ChildProcess" &&
+        probeData.worker?.ok === false &&
+        probeData.worker?.code === "ERR_ACCESS_DENIED" &&
+        probeData.worker?.perm === "WorkerThreads" &&
+        probeData.addonsAllowed === false &&
+        !fs.existsSync(writeTarget),
+      `node=${probeData.nodeVersion} addons=${probeData.addonsAllowed} netPerm=${probeData.netPermFlag}`
+    );
+  } finally {
+    fs.rmSync(permProbeDir, { recursive: true, force: true });
+  }
+
+  let commaRejected = false;
+  try {
+    buildSandboxNodeArgs("/tmp/bad,path/exec.js");
+  } catch (err: any) {
+    commaRejected = String(err?.message || "").includes("SANDBOX_PATH_INVALID");
+  }
+  check("6.2 buildSandboxNodeArgs fails closed on comma-containing --allow-fs-read path", commaRejected);
+
+  const pendingRes = await executeInSandbox(`await new Promise(() => {}); return "never";`);
+  check(
+    "6.3 Unresolved pending Promise exits cleanly with explicit error message",
+    pendingRes.success === false &&
+      String(pendingRes.error || "").includes("未返回结果") &&
+      getActiveSandboxCount() === 0,
+    pendingRes.error
+  );
+
+  const cancelCtrl = new AbortController();
+  setTimeout(() => cancelCtrl.abort(), 80);
+  const cancelRes = await executeInSandbox(`while (true) {}`, cancelCtrl.signal);
+  check(
+    "6.4 AbortSignal kills running sandbox child and clears registry",
+    cancelRes.success === false &&
+      String(cancelRes.error || "").includes("取消") &&
+      getActiveSandboxCount() === 0,
+    cancelRes.error
+  );
+
+  const finalTmpDirs = fs
+    .readdirSync(os.tmpdir())
+    .filter((f) => f.startsWith("uai-sandbox-") && !initialTmpDirs.includes(f));
+  check("6.5 Zero leaked temporary directories after permission & edge-case tests", finalTmpDirs.length === 0, finalTmpDirs.join(","));
+
   console.log(`\n=== P0-1 Sandbox Regression Summary: ${passed} passed, ${failed} failed ===`);
   if (failed > 0) process.exit(1);
 }

@@ -98,13 +98,51 @@ export interface DynamicReplanningResult {
 export interface DagValidationResult {
   valid: boolean;
   cycle?: string[];
+  duplicateTaskIds?: string[];
+  missingDependencies?: Array<{ taskId: string; missingDependsOn: string }>;
   error?: string;
 }
 
 export function checkDagCycles(tasks: Array<{ taskId: string; dependsOn: string[] }>): DagValidationResult {
+  if (!Array.isArray(tasks)) {
+    return { valid: false, error: "DAG 任务列表必须是数组。" };
+  }
+
   const taskMap = new Map<string, string[]>();
+  const duplicateSet = new Set<string>();
   for (const t of tasks) {
-    taskMap.set(t.taskId, Array.isArray(t.dependsOn) ? t.dependsOn : []);
+    if (!t || typeof t !== "object") {
+      return { valid: false, error: "DAG 中包含无效的任务对象。" };
+    }
+    const rawId = typeof t.taskId === "string" ? t.taskId.trim() : "";
+    if (!rawId) {
+      return { valid: false, error: "检测到空的或非法的 taskId。" };
+    }
+    if (taskMap.has(rawId)) {
+      duplicateSet.add(rawId);
+      continue;
+    }
+    if (t.dependsOn !== undefined && !Array.isArray(t.dependsOn)) {
+      return { valid: false, error: `任务 [${rawId}] 的 dependsOn 必须是数组。` };
+    }
+    const normalizedDeps: string[] = [];
+    for (const d of Array.isArray(t.dependsOn) ? t.dependsOn : []) {
+      const depId = typeof d === "string" ? d.trim() : "";
+      if (!depId) {
+        return { valid: false, error: `任务 [${rawId}] 的 dependsOn 包含空的或非法的任务 ID。` };
+      }
+      normalizedDeps.push(depId);
+    }
+    taskMap.set(rawId, normalizedDeps);
+  }
+
+  if (duplicateSet.size > 0) {
+    const duplicateTaskIds = Array.from(duplicateSet);
+    return {
+      valid: false,
+      duplicateTaskIds,
+      error: `检测到重复的 taskId: ${duplicateTaskIds.join(", ")}`,
+    };
   }
 
   // Check self-dependency
@@ -118,6 +156,27 @@ export function checkDagCycles(tasks: Array<{ taskId: string; dependsOn: string[
     }
   }
 
+  // Check missing/unknown dependsOn references (strictly reject)
+  const missingDependencies: Array<{ taskId: string; missingDependsOn: string }> = [];
+  for (const [id, deps] of taskMap.entries()) {
+    for (const dep of deps) {
+      if (!taskMap.has(dep)) {
+        missingDependencies.push({ taskId: id, missingDependsOn: dep });
+      }
+    }
+  }
+  if (missingDependencies.length > 0) {
+    const summary = missingDependencies
+      .slice(0, 6)
+      .map((m) => `${m.taskId} -> ${m.missingDependsOn}`)
+      .join(", ");
+    return {
+      valid: false,
+      missingDependencies,
+      error: `检测到不存在的前置依赖 taskId 引用: ${summary}`,
+    };
+  }
+
   // DFS cycle detection
   const visited = new Map<string, "visiting" | "visited">();
   const path: string[] = [];
@@ -128,10 +187,6 @@ export function checkDagCycles(tasks: Array<{ taskId: string; dependsOn: string[
 
     const deps = taskMap.get(curr) ?? [];
     for (const dep of deps) {
-      if (!taskMap.has(dep)) {
-        // Unknown dependency, not a cycle, but skip
-        continue;
-      }
       const state = visited.get(dep);
       if (state === "visiting") {
         const cycleStartIdx = path.indexOf(dep);
