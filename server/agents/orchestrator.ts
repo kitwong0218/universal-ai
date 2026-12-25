@@ -9,6 +9,7 @@ import { isBlockedIpAddress, sanitizeString } from "../security.ts";
 import { buildBuiltinTools, resolveExternalToolPolicy, type ExternalToolConfig } from "../tools/definitions.ts";
 import { callExternalApi } from "../tools/externalApi.ts";
 import {
+  assertValidIdempotencyScope,
   generateIdempotencyKey,
   type ExecutionLedger,
   type SideEffectExecutionTrace,
@@ -500,7 +501,7 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
   const pendingConfirmations: PendingConfirmation[] = [];
   const sideEffects: SideEffectExecutionTrace[] = req.sideEffectLog ?? [];
   const confirmedKeys = new Set(req.executionContext?.confirmedIdempotencyKeys ?? []);
-  const sessionId = req.executionContext?.sessionId || "default-session";
+  const sessionId = req.executionContext?.sessionId?.trim() || "";
   const nowIso = () => new Date().toISOString();
 
   const mediaBlocks = Array.isArray(req.mediaBlocks) ? req.mediaBlocks : [];
@@ -761,6 +762,25 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
             isWriteMethod &&
             (req.executionContext?.requireWriteConfirmation || highRiskCommitmentReason)
           ) {
+            if (!sessionId) {
+              const msg = "IDEMPOTENCY_CONTEXT_INVALID: 外部写操作缺少有效的 sessionId，已拒绝创建待确认请求或执行。";
+              resultPayload = {
+                ok: false,
+                status: 400,
+                error: msg,
+                code: "IDEMPOTENCY_CONTEXT_INVALID",
+              };
+              trace.push({
+                id: `tr-${trace.length + 1}`,
+                kind: "tool_result",
+                label: `外部 API 写操作因缺少 sessionId 被拦截`,
+                status: "error",
+                durationMs: Date.now() - t0,
+                detail: msg,
+                timestamp: nowIso(),
+              });
+              break;
+            }
             const warningPrefix = highRiskCommitmentReason
               ? `【高危资金/签约/法律承诺拦截：${highRiskCommitmentReason}，必须人工明确授权】`
               : "";
@@ -798,17 +818,50 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
               jsonBody: bodyPayload ?? null,
             };
 
-            const expectedIdempotencyKey = isWriteMethod
-              ? generateIdempotencyKey({
+            let writeScope:
+              | { sessionId: string; workflowId: string; taskId: string; toolName: string }
+              | null = null;
+            let expectedIdempotencyKey = "";
+            if (isWriteMethod) {
+              try {
+                writeScope = assertValidIdempotencyScope({
                   sessionId,
-                  workflowId: req.executionContext?.workflowId || "default",
-                  taskId: req.executionContext?.taskId || "default-task",
+                  workflowId: req.executionContext?.workflowId,
+                  taskId: req.executionContext?.taskId,
                   toolName: fnName,
+                });
+                expectedIdempotencyKey = generateIdempotencyKey({
+                  sessionId: writeScope.sessionId,
+                  workflowId: writeScope.workflowId,
+                  taskId: writeScope.taskId,
+                  toolName: writeScope.toolName,
                   method: policy.method,
                   url: targetUrl,
                   args: logicalArgs,
-                })
-              : "";
+                });
+              } catch (scopeErr) {
+                const msg =
+                  scopeErr instanceof Error
+                    ? scopeErr.message
+                    : "外部写操作缺少合法的 sessionId/workflowId/taskId/toolName，已拒绝执行。";
+                resultPayload = {
+                  ok: false,
+                  status: 400,
+                  error: msg,
+                  code: "IDEMPOTENCY_CONTEXT_INVALID",
+                };
+                trace.push({
+                  id: `tr-${trace.length + 1}`,
+                  kind: "tool_result",
+                  label: `外部 API 写操作因幂等上下文无效被拦截`,
+                  status: "error",
+                  durationMs: Date.now() - t0,
+                  detail: msg,
+                  timestamp: nowIso(),
+                });
+                break;
+              }
+            }
 
             const apiRes = await callExternalApi(
               {
@@ -818,17 +871,21 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
                 body: bodyPayload,
                 sideEffect: policy.sideEffect,
                 allowAutoRetry: policy.allowAutoRetry,
-                idempotencyContext: {
-                  sessionId,
-                  workflowId: req.executionContext?.workflowId || "default",
-                  taskId: req.executionContext?.taskId || "default-task",
-                  toolName: fnName,
-                  args: logicalArgs,
-                  userConfirmedUncertainRetry: Boolean(
-                    expectedIdempotencyKey && confirmedKeys.has(expectedIdempotencyKey)
-                  ),
-                  ledger: req.executionContext?.ledger,
-                },
+                ...(writeScope
+                  ? {
+                      idempotencyContext: {
+                        sessionId: writeScope.sessionId,
+                        workflowId: writeScope.workflowId,
+                        taskId: writeScope.taskId,
+                        toolName: writeScope.toolName,
+                        args: logicalArgs,
+                        userConfirmedUncertainRetry: Boolean(
+                          expectedIdempotencyKey && confirmedKeys.has(expectedIdempotencyKey)
+                        ),
+                        ledger: req.executionContext?.ledger,
+                      },
+                    }
+                  : {}),
               },
               req.signal,
               req.externalApiDispatcher

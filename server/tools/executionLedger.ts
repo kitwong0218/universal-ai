@@ -44,7 +44,8 @@ export type LedgerHealthState =
   | "non_file_rejected"
   | "persist_failed"
   | "integrity_failed"
-  | "key_missing";
+  | "key_missing"
+  | "key_invalid";
 
 export interface LedgerHmacEnvelopeV2 {
   schemaVersion: 2;
@@ -82,12 +83,114 @@ const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
 const VALID_KEY_ID_RE = /^[a-zA-Z0-9._-]{1,48}$/;
 const HEX_SHA256_RE = /^[a-f0-9]{64}$/i;
+const IDEMPOTENCY_SCOPE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/;
+
+export const FORBIDDEN_IDEMPOTENCY_PLACEHOLDERS = new Set([
+  "default-session",
+  "default",
+  "default-task",
+  "direct-tool",
+  "manual-call",
+  "unknown",
+  "none",
+  "null",
+  "undefined",
+  "n/a",
+]);
+
+export interface IdempotencyScopeValidationResult {
+  ok: true;
+  value: string;
+}
+
+export interface IdempotencyScopeValidationError {
+  ok: false;
+  code: "IDEMPOTENCY_CONTEXT_INVALID";
+  error: string;
+}
+
+export function validateIdempotencyScopeField(
+  fieldName: "sessionId" | "workflowId" | "taskId" | "toolName",
+  raw: unknown,
+  maxLength: number
+): IdempotencyScopeValidationResult | IdempotencyScopeValidationError {
+  if (typeof raw !== "string") {
+    return {
+      ok: false,
+      code: "IDEMPOTENCY_CONTEXT_INVALID",
+      error: `IDEMPOTENCY_CONTEXT_INVALID: 缺少有效的 ${fieldName} 字段，禁止使用默认值回退。`,
+    };
+  }
+  if (raw.length === 0 || raw.trim().length === 0) {
+    return {
+      ok: false,
+      code: "IDEMPOTENCY_CONTEXT_INVALID",
+      error: `IDEMPOTENCY_CONTEXT_INVALID: ${fieldName} 不能为空白，禁止使用默认值回退。`,
+    };
+  }
+  if (raw !== raw.trim() || /[\x00-\x1f\x7f\s]/.test(raw)) {
+    return {
+      ok: false,
+      code: "IDEMPOTENCY_CONTEXT_INVALID",
+      error: `IDEMPOTENCY_CONTEXT_INVALID: ${fieldName} 包含非法空白或控制字符。`,
+    };
+  }
+  if (raw.length > maxLength) {
+    return {
+      ok: false,
+      code: "IDEMPOTENCY_CONTEXT_INVALID",
+      error: `IDEMPOTENCY_CONTEXT_INVALID: ${fieldName} 长度超出限制（最大 ${maxLength}）。`,
+    };
+  }
+  if (!IDEMPOTENCY_SCOPE_ID_RE.test(raw)) {
+    return {
+      ok: false,
+      code: "IDEMPOTENCY_CONTEXT_INVALID",
+      error: `IDEMPOTENCY_CONTEXT_INVALID: ${fieldName} 格式非法，仅允许安全标识符字符。`,
+    };
+  }
+  if (FORBIDDEN_IDEMPOTENCY_PLACEHOLDERS.has(raw.toLowerCase())) {
+    return {
+      ok: false,
+      code: "IDEMPOTENCY_CONTEXT_INVALID",
+      error: `IDEMPOTENCY_CONTEXT_INVALID: 禁止使用占位默认值 "${raw}" 作为 ${fieldName}。`,
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+export function assertValidIdempotencyScope(params: {
+  sessionId: unknown;
+  workflowId: unknown;
+  taskId: unknown;
+  toolName: unknown;
+}): { sessionId: string; workflowId: string; taskId: string; toolName: string } {
+  const s = validateIdempotencyScopeField("sessionId", params.sessionId, 128);
+  if (!s.ok) throw new Error(s.error);
+  const w = validateIdempotencyScopeField("workflowId", params.workflowId, 64);
+  if (!w.ok) throw new Error(w.error);
+  const t = validateIdempotencyScopeField("taskId", params.taskId, 64);
+  if (!t.ok) throw new Error(t.error);
+  const n = validateIdempotencyScopeField("toolName", params.toolName, 80);
+  if (!n.ok) throw new Error(n.error);
+  return {
+    sessionId: s.value,
+    workflowId: w.value,
+    taskId: t.value,
+    toolName: n.value,
+  };
+}
 
 // Single in-memory dev/test key when NODE_ENV !== "production" and LEDGER_HMAC_SECRET is unset.
 // Never persisted to disk; production strictly fails closed without LEDGER_HMAC_SECRET.
 let devEphemeralLedgerKey: string | null = null;
 let devEphemeralKeyWarned = false;
-let sessionKeyReuseWarned = false;
+
+export function isSecretEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash("sha256").update(a, "utf-8").digest();
+  const hashB = crypto.createHash("sha256").update(b, "utf-8").digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
 
 export function validateLedgerHmacSecret(rawSecret: string): string | null {
   const secret = rawSecret.trim();
@@ -156,13 +259,45 @@ export function resolveLedgerKeyring(options?: {
   hmacSecret?: string | null;
   hmacKeyId?: string;
   previousHmacSecrets?: string | Record<string, string>;
+  sessionSecret?: string;
+  writeAuthSecret?: string;
   isProduction?: boolean;
-}): { ok: true; keyring: LedgerKeyringConfig } | { ok: false; error: string } {
+}):
+  | { ok: true; keyring: LedgerKeyringConfig }
+  | { ok: false; state: "key_missing" | "key_invalid"; error: string } {
   const isProduction = options?.isProduction ?? process.env.NODE_ENV === "production";
   const activeKeyId = sanitizeKeyId(options?.hmacKeyId ?? process.env.LEDGER_HMAC_KEY_ID);
   const previousSecrets = parsePreviousSecrets(
     options?.previousHmacSecrets ?? process.env.LEDGER_HMAC_PREVIOUS_SECRETS
   );
+
+  const sessionSecret = (
+    options !== undefined && "sessionSecret" in options
+      ? (options.sessionSecret ?? "")
+      : (process.env.SESSION_SECRET ?? "")
+  ).trim();
+  const writeAuthSecret = (
+    options !== undefined && "writeAuthSecret" in options
+      ? (options.writeAuthSecret ?? "")
+      : (process.env.WRITE_AUTH_HMAC_SECRET ?? "")
+  ).trim();
+
+  const checkKeySeparation = (candidate: string, label: string): string | null => {
+    if (sessionSecret && isSecretEqual(candidate, sessionSecret)) {
+      return `LEDGER_KEY_REUSE_FORBIDDEN: ${label} 不得与 SESSION_SECRET 相同；必须配置独立服务端密钥以遵循密钥分离原则（fail-closed）。`;
+    }
+    if (writeAuthSecret && isSecretEqual(candidate, writeAuthSecret)) {
+      return `LEDGER_KEY_REUSE_FORBIDDEN: ${label} 不得与 WRITE_AUTH_HMAC_SECRET 相同；必须配置独立服务端密钥以遵循密钥分离原则（fail-closed）。`;
+    }
+    return null;
+  };
+
+  for (const [prevId, prevSecret] of previousSecrets.entries()) {
+    const prevReuseErr = checkKeySeparation(prevSecret, `LEDGER_HMAC_PREVIOUS_SECRETS[${prevId}]`);
+    if (prevReuseErr) {
+      return { ok: false, state: "key_invalid", error: prevReuseErr };
+    }
+  }
 
   const explicitProvided = options !== undefined && "hmacSecret" in options;
   const rawSecret = explicitProvided
@@ -172,14 +307,11 @@ export function resolveLedgerKeyring(options?: {
   if (rawSecret) {
     const strengthErr = validateLedgerHmacSecret(rawSecret);
     if (strengthErr) {
-      return { ok: false, error: `LEDGER_KEY_INVALID: ${strengthErr}` };
+      return { ok: false, state: "key_invalid", error: `LEDGER_KEY_INVALID: ${strengthErr}` };
     }
-    const sessionSecret = (process.env.SESSION_SECRET ?? "").trim();
-    if (sessionSecret && rawSecret === sessionSecret && !sessionKeyReuseWarned) {
-      sessionKeyReuseWarned = true;
-      console.warn(
-        "[ledger-warning] LEDGER_HMAC_SECRET 与 SESSION_SECRET 相同；生产环境必须使用独立密钥以遵循密钥分离原则。"
-      );
+    const reuseErr = checkKeySeparation(rawSecret, "LEDGER_HMAC_SECRET");
+    if (reuseErr) {
+      return { ok: false, state: "key_invalid", error: reuseErr };
     }
     return { ok: true, keyring: { activeKeyId, activeSecret: rawSecret, previousSecrets } };
   }
@@ -188,6 +320,7 @@ export function resolveLedgerKeyring(options?: {
   if (isProduction || explicitProvided) {
     return {
       ok: false,
+      state: "key_missing",
       error:
         "LEDGER_KEY_MISSING: 未配置独立服务端 LEDGER_HMAC_SECRET（生产环境或显式空密钥配置禁止静默回退），已按 fail-closed 阻断写操作。",
     };
@@ -273,12 +406,18 @@ export function generateIdempotencyKey(params: {
   url: string;
   args: unknown;
 }): string {
+  const scope = assertValidIdempotencyScope({
+    sessionId: params.sessionId,
+    workflowId: params.workflowId,
+    taskId: params.taskId,
+    toolName: params.toolName,
+  });
   const canonicalPayload = canonicalizeJson({
     v: 1,
-    sessionId: params.sessionId || "default-session",
-    workflowId: params.workflowId || "default",
-    taskId: params.taskId || "default-task",
-    toolName: params.toolName,
+    sessionId: scope.sessionId,
+    workflowId: scope.workflowId,
+    taskId: scope.taskId,
+    toolName: scope.toolName,
     method: params.method.toUpperCase(),
     url: params.url,
     args: params.args ?? null,
@@ -383,6 +522,8 @@ export class ExecutionLedger {
     hmacSecret?: string | null;
     hmacKeyId?: string;
     previousHmacSecrets?: string | Record<string, string>;
+    sessionSecret?: string;
+    writeAuthSecret?: string;
     isProduction?: boolean;
   };
   private readonly allowUnsignedV1Migration?: boolean;
@@ -400,6 +541,8 @@ export class ExecutionLedger {
     hmacSecret?: string | null;
     hmacKeyId?: string;
     previousHmacSecrets?: string | Record<string, string>;
+    sessionSecret?: string;
+    writeAuthSecret?: string;
     isProduction?: boolean;
     allowUnsignedV1Migration?: boolean;
   }) {
@@ -413,6 +556,8 @@ export class ExecutionLedger {
       ("hmacSecret" in options ||
         "hmacKeyId" in options ||
         "previousHmacSecrets" in options ||
+        "sessionSecret" in options ||
+        "writeAuthSecret" in options ||
         "isProduction" in options)
     ) {
       this.keyringOptions = {
@@ -421,6 +566,8 @@ export class ExecutionLedger {
         ...(options.previousHmacSecrets !== undefined
           ? { previousHmacSecrets: options.previousHmacSecrets }
           : {}),
+        ...("sessionSecret" in options ? { sessionSecret: options.sessionSecret } : {}),
+        ...("writeAuthSecret" in options ? { writeAuthSecret: options.writeAuthSecret } : {}),
         ...(options.isProduction !== undefined ? { isProduction: options.isProduction } : {}),
       };
     }
@@ -466,7 +613,7 @@ export class ExecutionLedger {
   private getKeyringOrSetUnhealthy(): LedgerKeyringConfig | null {
     const resolved = resolveLedgerKeyring(this.keyringOptions);
     if (!resolved.ok) {
-      this.setUnhealthy("key_missing", resolved.error);
+      this.setUnhealthy(resolved.state, resolved.error);
       return null;
     }
     this.activeKeyId = resolved.keyring.activeKeyId;
@@ -701,12 +848,29 @@ export class ExecutionLedger {
       const safeStatus: LedgerStatus = status === "pending" ? "uncertain_side_effect" : status;
       if (status === "pending") recoveredOnLoad = true;
 
+      let validatedScope: { sessionId: string; workflowId: string; taskId: string; toolName: string };
+      try {
+        validatedScope = assertValidIdempotencyScope({
+          sessionId: r.sessionId,
+          workflowId: r.workflowId,
+          taskId: r.taskId,
+          toolName: r.toolName,
+        });
+      } catch (scopeErr: any) {
+        this.records.clear();
+        this.setUnhealthy(
+          "corrupt",
+          `LEDGER_RECORD_SCOPE_INVALID: 幂等账本记录作用域字段无效或为禁止占位值（${scopeErr?.message || String(scopeErr)}），已按 fail-closed 阻断写操作。`
+        );
+        return;
+      }
+
       this.records.set(key, {
         idempotencyKey: key,
-        sessionId: typeof r.sessionId === "string" ? r.sessionId.slice(0, 128) : "default-session",
-        workflowId: typeof r.workflowId === "string" ? r.workflowId.slice(0, 64) : "default",
-        taskId: typeof r.taskId === "string" ? r.taskId.slice(0, 64) : "default-task",
-        toolName: typeof r.toolName === "string" ? r.toolName.slice(0, 80) : "external_api",
+        sessionId: validatedScope.sessionId,
+        workflowId: validatedScope.workflowId,
+        taskId: validatedScope.taskId,
+        toolName: validatedScope.toolName,
         sideEffect: "write",
         method,
         url: r.url as string,

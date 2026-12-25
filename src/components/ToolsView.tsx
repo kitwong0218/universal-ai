@@ -13,6 +13,30 @@ interface ToolsViewProps {
   onSaveExternalTools: (tools: ExternalToolConfig[]) => void;
 }
 
+const TOOLS_WORKFLOW_STORAGE_KEY = "uai_tools_workflow_id_v1";
+
+function createStableId(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${rand}`;
+}
+
+function getOrCreateToolsWorkflowId(): string {
+  try {
+    const existing = window.sessionStorage.getItem(TOOLS_WORKFLOW_STORAGE_KEY)?.trim();
+    if (existing && /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,63}$/.test(existing)) {
+      return existing;
+    }
+    const created = createStableId("tools-wf");
+    window.sessionStorage.setItem(TOOLS_WORKFLOW_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return createStableId("tools-wf");
+  }
+}
+
 const DEFAULT_CODE = `// 服务端隔离 JavaScript 沙箱（ES2022，3 秒超时，禁止网络与文件系统）
 const samples = [12, 18, 25, 31, 29, 42, 38];
 const avg = samples.reduce((a, b) => a + b, 0) / samples.length;
@@ -37,6 +61,8 @@ export function ToolsView({ externalTools, onSaveExternalTools }: ToolsViewProps
   const [newMethod, setNewMethod] = useState<"GET" | "POST">("GET");
 
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [workflowId] = useState<string>(() => getOrCreateToolsWorkflowId());
+  const [toolTaskIds, setToolTaskIds] = useState<Record<string, string>>({});
   const [testResult, setTestResult] = useState<{ toolName: string; res: ExternalApiResult } | null>(
     null
   );
@@ -91,11 +117,17 @@ export function ToolsView({ externalTools, onSaveExternalTools }: ToolsViewProps
 
   const handleTestTool = async (tool: ExternalToolConfig) => {
     setTestingId(tool.id);
+    const stableTaskId = toolTaskIds[tool.id] || createStableId("tools-task");
+    if (!toolTaskIds[tool.id]) {
+      setToolTaskIds((prev) => ({ ...prev, [tool.id]: stableTaskId }));
+    }
     try {
       const res = await invokeExternalApiTool({
         url: tool.url,
         method: tool.method,
         headers: tool.headers,
+        workflowId,
+        taskId: stableTaskId,
       });
       setTestResult({ toolName: tool.name, res });
     } catch (err) {

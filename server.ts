@@ -35,6 +35,7 @@ import {
   decideWriteAuthorization,
   issueWriteAuthorization,
 } from "./server/tools/writeAuthorization.ts";
+import { validateIdempotencyScopeField } from "./server/tools/executionLedger.ts";
 import { createBoundedRateLimiter } from "./server/rateLimiter.ts";
 import { sanitizeString } from "./server/security.ts";
 import {
@@ -807,8 +808,28 @@ async function startServer() {
       const headers =
         req.body?.headers && typeof req.body.headers === "object" ? req.body.headers : undefined;
       const body = req.body?.body;
-      const workflowId = sanitizeString(req.body?.workflowId, 64) || "direct-tool";
-      const taskId = sanitizeString(req.body?.taskId, 64) || "manual-call";
+      const wfValidation = validateIdempotencyScopeField("workflowId", req.body?.workflowId, 64);
+      if (!wfValidation.ok) {
+        res.status(400).json({
+          ok: false,
+          status: 400,
+          error: wfValidation.error,
+          code: "INVALID_WORKFLOW_ID",
+        });
+        return;
+      }
+      const taskValidation = validateIdempotencyScopeField("taskId", req.body?.taskId, 64);
+      if (!taskValidation.ok) {
+        res.status(400).json({
+          ok: false,
+          status: 400,
+          error: taskValidation.error,
+          code: "INVALID_TASK_ID",
+        });
+        return;
+      }
+      const workflowId = wfValidation.value;
+      const taskId = taskValidation.value;
 
       let consumedIdempotencyKey: string | undefined;
 
@@ -888,25 +909,37 @@ async function startServer() {
           body,
           sideEffect: policy.sideEffect,
           allowAutoRetry: policy.allowAutoRetry,
-          ...(policy.sideEffect === "write"
-            ? {
-                idempotencyContext: {
-                  sessionId: ownerId || "default-session",
-                  workflowId,
-                  taskId,
-                  toolName: "direct_external_api",
-                  args: { url, method: policy.method, body: body ?? null },
-                  userConfirmedUncertainRetry: Boolean(
-                    consumedIdempotencyKey && req.body?.userConfirmedUncertainRetry === true
-                  ),
-                },
-              }
-            : {}),
+              ...(policy.sideEffect === "write"
+                ? {
+                    idempotencyContext: {
+                      sessionId: ownerId!,
+                      workflowId,
+                      taskId,
+                      toolName: "direct_external_api",
+                      args: { url, method: policy.method, body: body ?? null },
+                      userConfirmedUncertainRetry: Boolean(
+                        consumedIdempotencyKey && req.body?.userConfirmedUncertainRetry === true
+                      ),
+                    },
+                  }
+                : {}),
         },
         reqController.signal
       );
       if (reqController.signal.aborted && !res.headersSent) {
         res.status(499).json(result);
+        return;
+      }
+      if (!result.ok && result.statusText === "LEDGER_UNAVAILABLE") {
+        res.status(503).json(result);
+        return;
+      }
+      if (
+        !result.ok &&
+        (result.statusText === "IDEMPOTENCY_CONTEXT_REQUIRED" ||
+          result.statusText === "IDEMPOTENCY_CONTEXT_INVALID")
+      ) {
+        res.status(400).json(result);
         return;
       }
       res.status(result.ok || result.status > 0 ? 200 : 400).json(result);

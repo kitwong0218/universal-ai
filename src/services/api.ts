@@ -164,8 +164,8 @@ export async function invokeExternalApiTool(params: {
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers?: Record<string, string>;
   body?: unknown;
-  workflowId?: string;
-  taskId?: string;
+  workflowId: string;
+  taskId: string;
   authorizationId?: string;
   userConfirmedUncertainRetry?: boolean;
   signal?: AbortSignal;

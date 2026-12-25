@@ -123,8 +123,14 @@ async function runPhase4Tests() {
     "http://metadata.google.internal/computeMetadata/v1/",
   ];
 
-  for (const targetUrl of liveBlockedTargets) {
-    const res = await postJsonWithCookie("/api/tools/external-api", { url: targetUrl, method: "GET" });
+  for (let i = 0; i < liveBlockedTargets.length; i += 1) {
+    const targetUrl = liveBlockedTargets[i];
+    const res = await postJsonWithCookie("/api/tools/external-api", {
+      url: targetUrl,
+      method: "GET",
+      workflowId: "wf-phase4-ssrf-check",
+      taskId: `task-ssrf-${i + 1}`,
+    });
     assert(
       `实测 HTTP /api/tools/external-api 拦截: ${targetUrl}`,
       res.status === 400 && res.json.ok === false && Boolean(res.json.error),

@@ -666,10 +666,14 @@ async function main() {
       );
 
       // One-time external write authorization over HTTP
+      const testWfId = "wf-phase10-wauth";
+      const testTaskId = "task-phase10-wauth-1";
       const bypassBool = await apiReq(cookieA, "POST", "/api/tools/external-api", {
         url: "http://127.0.0.1:3000/api/health",
         method: "POST",
         body: { test: 1 },
+        workflowId: testWfId,
+        taskId: testTaskId,
         explicitWriteConfirmed: true, // MUST BE IGNORED!
       });
       const grantId: string = bypassBool.data?.authorization?.id ?? "";
@@ -684,6 +688,8 @@ async function main() {
         url: "http://127.0.0.1:3000/api/health",
         method: "POST",
         body: { test: 1 },
+        workflowId: testWfId,
+        taskId: testTaskId,
         authorizationId: grantId,
       });
       assert(
@@ -707,12 +713,16 @@ async function main() {
         url: "http://127.0.0.1:3000/api/health",
         method: "POST",
         body: { test: 1 },
+        workflowId: testWfId,
+        taskId: testTaskId,
         authorizationId: grantId,
       });
       const useTampered = await apiReq(cookieA, "POST", "/api/tools/external-api", {
         url: "http://127.0.0.1:3000/api/health",
         method: "POST",
         body: { test: 999 },
+        workflowId: testWfId,
+        taskId: testTaskId,
         authorizationId: grantId,
       });
       assert(
@@ -727,12 +737,16 @@ async function main() {
         url: "http://127.0.0.1:3000/api/health",
         method: "POST",
         body: { test: 1 },
+        workflowId: testWfId,
+        taskId: testTaskId,
         authorizationId: grantId,
       });
       const replay = await apiReq(cookieA, "POST", "/api/tools/external-api", {
         url: "http://127.0.0.1:3000/api/health",
         method: "POST",
         body: { test: 1 },
+        workflowId: testWfId,
+        taskId: testTaskId,
         authorizationId: grantId,
       });
       assert(

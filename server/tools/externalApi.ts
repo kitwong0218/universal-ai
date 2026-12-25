@@ -2,13 +2,18 @@ import dns from "node:dns";
 import { Agent, type Dispatcher, fetch as undiciFetch } from "undici";
 import { assertSafeExternalUrl, isBlockedIpAddress } from "../security.ts";
 import { resolveExternalToolPolicy, type ExternalToolMethod, type ToolSideEffect } from "./definitions.ts";
-import { ExecutionLedger, executionLedger, type LedgerStatus } from "./executionLedger.ts";
+import {
+  ExecutionLedger,
+  assertValidIdempotencyScope,
+  executionLedger,
+  type LedgerStatus,
+} from "./executionLedger.ts";
 
 export interface ExternalApiIdempotencyContext {
-  sessionId?: string;
-  workflowId?: string;
-  taskId?: string;
-  toolName?: string;
+  sessionId: string;
+  workflowId: string;
+  taskId: string;
+  toolName: string;
   args?: unknown;
   userConfirmedUncertainRetry?: boolean;
   ledger?: ExecutionLedger;
@@ -263,11 +268,35 @@ export async function callExternalApi(
       };
     }
 
+    let validatedScope: { sessionId: string; workflowId: string; taskId: string; toolName: string };
+    try {
+      validatedScope = assertValidIdempotencyScope({
+        sessionId: req.idempotencyContext.sessionId,
+        workflowId: req.idempotencyContext.workflowId,
+        taskId: req.idempotencyContext.taskId,
+        toolName: req.idempotencyContext.toolName,
+      });
+    } catch (scopeErr) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: "IDEMPOTENCY_CONTEXT_INVALID",
+        url: req.url,
+        contentType: "",
+        data: null,
+        truncated: false,
+        durationMs: Date.now() - start,
+        error: scopeErr instanceof Error ? scopeErr.message : "幂等上下文参数无效，已拒绝并确保 0 请求外发。",
+        sideEffect: "write",
+        requiresUserConfirmation: true,
+      };
+    }
+
     const slot = ledger.acquireWriteSlot({
-      sessionId: req.idempotencyContext.sessionId || "default-session",
-      workflowId: req.idempotencyContext.workflowId || "default",
-      taskId: req.idempotencyContext.taskId || "default-task",
-      toolName: req.idempotencyContext.toolName || "external_api",
+      sessionId: validatedScope.sessionId,
+      workflowId: validatedScope.workflowId,
+      taskId: validatedScope.taskId,
+      toolName: validatedScope.toolName,
       method,
       url: req.url,
       args: req.idempotencyContext.args ?? req.body ?? null,
