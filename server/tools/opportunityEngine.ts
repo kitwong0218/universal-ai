@@ -228,6 +228,30 @@ const TRACKING_QUERY_PARAMS = new Set([
   "source",
 ]);
 
+const SUSPICIOUS_REDIRECT_PARAM_KEYS = new Set([
+  "redirect",
+  "redirect_uri",
+  "redirect_url",
+  "next",
+  "return",
+  "return_to",
+  "url",
+  "target",
+  "goto",
+  "callback",
+]);
+
+const VALID_STATUSES = new Set<OpportunityStatus>([
+  "pending_verification",
+  "eligible_for_review",
+  "rejected",
+  "archived",
+]);
+
+const BLOCKED_CURRENCY_KEYS = new Set(["__PROTO__", "CONSTRUCTOR", "PROTOTYPE"]);
+const VALID_CURRENCY_CODE_RE = /^[A-Z]{2,6}$/;
+const MAX_SAFE_AMOUNT = 1_000_000_000;
+
 const DEPOSIT_OR_UPFRONT_PATTERNS: RegExp[] = [
   /押金/,
   /保证金/,
@@ -347,6 +371,45 @@ function parseFiniteNonNegative(value: unknown): { value: number; invalid: boole
   return { value: Math.min(round2(num), 1_000_000_000), invalid: false };
 }
 
+function sanitizeCurrencyCode(
+  raw: unknown,
+  fallback = "RM"
+): { currency: string; invalid: boolean } {
+  const safeFallback = VALID_CURRENCY_CODE_RE.test(fallback) && !BLOCKED_CURRENCY_KEYS.has(fallback)
+    ? fallback
+    : "RM";
+  if (raw === undefined || raw === null) {
+    return { currency: safeFallback, invalid: false };
+  }
+  if (typeof raw !== "string") {
+    return { currency: safeFallback, invalid: true };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { currency: safeFallback, invalid: false };
+  }
+  const upper = trimmed.toUpperCase();
+  if (BLOCKED_CURRENCY_KEYS.has(upper) || !VALID_CURRENCY_CODE_RE.test(upper)) {
+    return { currency: safeFallback, invalid: true };
+  }
+  return { currency: upper, invalid: false };
+}
+
+function sanitizeStringList(raw: unknown, maxItems = 40, maxItemLen = 300): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const cleaned = sanitizeString(item.replace(/[\r\n\0]+/g, " "), maxItemLen);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    result.push(cleaned);
+    if (result.length >= maxItems) break;
+  }
+  return result;
+}
+
 function resolveConfig(config?: OpportunityEvaluationConfig): ResolvedEvaluationConfig {
   if (!config || typeof config !== "object") {
     return { ...DEFAULT_CONFIG };
@@ -361,8 +424,10 @@ function resolveConfig(config?: OpportunityEvaluationConfig): ResolvedEvaluation
     100,
     DEFAULT_CONFIG.minVerificationScore
   );
-  const defaultCurrency =
-    sanitizeString(config.defaultCurrency, 8).toUpperCase() || DEFAULT_CONFIG.defaultCurrency;
+  const defaultCurrency = sanitizeCurrencyCode(
+    config.defaultCurrency,
+    DEFAULT_CONFIG.defaultCurrency
+  ).currency;
 
   return {
     // Hard-locked to RM 0 regardless of caller config; bypass attempts are flagged and ignored.
@@ -416,6 +481,81 @@ function normalizeIsoTimestamp(raw: unknown, fallback: string): string {
   const parsed = Date.parse(raw.trim());
   if (Number.isNaN(parsed)) return fallback;
   return new Date(parsed).toISOString();
+}
+
+function pickSafeTimestamp(
+  a: unknown,
+  b: unknown,
+  mode: "earliest" | "latest",
+  fallback: string
+): string {
+  const isoA = typeof a === "string" && !Number.isNaN(Date.parse(a.trim()))
+    ? new Date(Date.parse(a.trim())).toISOString()
+    : null;
+  const isoB = typeof b === "string" && !Number.isNaN(Date.parse(b.trim()))
+    ? new Date(Date.parse(b.trim())).toISOString()
+    : null;
+  if (isoA && isoB) {
+    const msA = Date.parse(isoA);
+    const msB = Date.parse(isoB);
+    return mode === "earliest" ? (msA <= msB ? isoA : isoB) : (msA >= msB ? isoA : isoB);
+  }
+  return isoA ?? isoB ?? fallback;
+}
+
+function isSuspiciousRedirectValue(rawValue: string): boolean {
+  const value = rawValue.trim();
+  if (!value) return false;
+  const lower = value.toLowerCase();
+  if (
+    lower.startsWith("javascript:") ||
+    lower.startsWith("data:") ||
+    lower.startsWith("file:") ||
+    lower.startsWith("vbscript:")
+  ) {
+    return true;
+  }
+  if (/^https?:\/\//i.test(value)) {
+    let target: URL;
+    try {
+      target = new URL(value);
+    } catch {
+      return true;
+    }
+    const targetHost = target.hostname
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.$/, "");
+    if (
+      !targetHost ||
+      BLOCKED_SOURCE_HOSTNAMES.has(targetHost) ||
+      targetHost.endsWith(".local") ||
+      targetHost.endsWith(".localhost") ||
+      targetHost.endsWith(".internal") ||
+      targetHost.endsWith(".onion")
+    ) {
+      return true;
+    }
+    if (net.isIP(targetHost) && isBlockedIpAddress(targetHost)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSuspiciousRedirectParam(urlString: string): boolean {
+  if (!urlString) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return false;
+  }
+  for (const [key, value] of parsed.searchParams.entries()) {
+    if (!SUSPICIOUS_REDIRECT_PARAM_KEYS.has(key.toLowerCase())) continue;
+    if (isSuspiciousRedirectValue(value)) return true;
+  }
+  return false;
 }
 
 function normalizeCategory(raw: unknown): OpportunityCategory {
@@ -744,7 +884,8 @@ export function evaluateOpportunity(
   const description = sanitizeString(safeInput.description, 2000);
   const category = normalizeCategory(safeInput.category);
   const sourceName = sanitizeString(safeInput.sourceName, 100) || "未知来源";
-  const currency = sanitizeString(safeInput.currency, 8).toUpperCase() || cfg.defaultCurrency;
+  const currencyParsed = sanitizeCurrencyCode(safeInput.currency, cfg.defaultCurrency);
+  const currency = currencyParsed.currency;
   const sourceTrustLevel = normalizeTrustLevel(safeInput.sourceTrustLevel);
 
   const createdAt = normalizeIsoTimestamp(safeInput.createdAt, nowIso);
@@ -804,6 +945,12 @@ export function evaluateOpportunity(
   if (title === "未命名机会") {
     riskFlags.push("MISSING_TITLE");
     reviewReasons.push("机会缺少有效标题。");
+    riskScore += 15;
+  }
+
+  if (currencyParsed.invalid) {
+    riskFlags.push("INVALID_CURRENCY_CODE");
+    reviewReasons.push(`货币代码格式非法，已安全回退为默认货币 ${cfg.defaultCurrency}。`);
     riskScore += 15;
   }
 
@@ -900,6 +1047,13 @@ export function evaluateOpportunity(
     riskFlags.push("INVALID_OR_UNSAFE_SOURCE_URL");
     riskScore += 30;
     reviewReasons.push(urlResult.reason || "来源 URL 无效或被安全规则拒绝。");
+  } else if (hasSuspiciousRedirectParam(urlResult.normalizedUrl)) {
+    requiresManualReview = true;
+    riskFlags.push("SUSPICIOUS_REDIRECT_PARAM");
+    riskScore += 20;
+    reviewReasons.push(
+      "来源 URL 包含可疑跳转参数（指向本地/内网地址或危险协议），任何未来抓取前必须重新经过 SSRF 校验。"
+    );
   }
 
   if (sourceTrustLevel === "unknown" || sourceTrustLevel === "low") {
@@ -1046,65 +1200,213 @@ export function evaluateOpportunity(
 }
 
 function mergeDistinctEvidence(
-  primary: OpportunityEvidence[],
-  secondary: OpportunityEvidence[]
+  primary: unknown,
+  secondary: unknown,
+  fallbackTime: string
 ): OpportunityEvidence[] {
+  const combined = [
+    ...(Array.isArray(primary) ? primary : []),
+    ...(Array.isArray(secondary) ? secondary : []),
+  ];
+  const { evidence: sanitized } = sanitizeEvidenceList(combined, fallbackTime);
   const seen = new Set<string>();
   const merged: OpportunityEvidence[] = [];
-  for (const item of [...primary, ...secondary]) {
+  for (const item of sanitized) {
     const key = `${item.type}|${item.summary.toLowerCase().trim()}|${item.sourceUrl ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    merged.push({ ...item, verified: false });
+    merged.push({
+      id: item.id,
+      type: item.type,
+      summary: item.summary,
+      ...(item.sourceUrl ? { sourceUrl: item.sourceUrl } : {}),
+      ...(item.sourceUrlValid !== undefined ? { sourceUrlValid: item.sourceUrlValid } : {}),
+      credibilityScore: item.credibilityScore,
+      verified: false,
+      capturedAt: item.capturedAt,
+    });
+    if (merged.length >= 30) break;
   }
-  return merged.slice(0, 30);
+  return merged;
+}
+
+function sanitizeRecordForDedupe(record: OpportunityRecord, nowIso: string): OpportunityRecord {
+  const raw = record as unknown as Record<string, unknown>;
+  const safeTitle = sanitizeString(raw.title, 160) || "未命名机会";
+  const safeDescription = sanitizeString(raw.description, 2000);
+  const safeCategory = normalizeCategory(raw.category);
+  const safeSourceName = sanitizeString(raw.sourceName, 100) || "未知来源";
+  const safeCurrencyParsed = sanitizeCurrencyCode(raw.currency, DEFAULT_CONFIG.defaultCurrency);
+  const safeCurrency = safeCurrencyParsed.currency;
+  const safeTrustLevel = normalizeTrustLevel(raw.sourceTrustLevel);
+
+  const createdAt = normalizeIsoTimestamp(raw.createdAt, nowIso);
+  const updatedAt = normalizeIsoTimestamp(raw.updatedAt, createdAt);
+
+  const normalizedUrlResult = normalizeSourceUrl(raw.sourceUrl);
+  const { evidence: sanitizedEvidence, invalidCount: invalidEvidenceCount } = sanitizeEvidenceList(
+    raw.evidence,
+    createdAt
+  );
+
+  const revenueParsed = parseFiniteNonNegative(raw.estimatedRevenue);
+  const costParsed = parseFiniteNonNegative(raw.estimatedCost);
+  const hoursParsed = parseFiniteNonNegative(raw.estimatedHours);
+  const estimatedRevenue = revenueParsed.value;
+  const estimatedCost = costParsed.value;
+  const estimatedHours = hoursParsed.value;
+  const estimatedNetIncome = round2(estimatedRevenue - estimatedCost);
+  const estimatedHourlyRate =
+    estimatedHours > 0 ? round2(estimatedNetIncome / estimatedHours) : null;
+
+  const combinedText = [safeTitle, safeDescription, ...sanitizedEvidence.map((e) => e.summary)].join(
+    "\n"
+  );
+  const depositDetected = matchesNonNegated(combinedText, DEPOSIT_OR_UPFRONT_PATTERNS);
+  const paidQualificationDetected = matchesNonNegated(combinedText, PAID_QUALIFICATION_PATTERNS);
+  const scamDetected = matchesAny(combinedText, OBVIOUS_SCAM_PATTERNS);
+  const sensitiveDataDetected = matchesNonNegated(combinedText, SENSITIVE_DATA_PATTERNS);
+  const legalCommitmentDetected = matchesNonNegated(combinedText, LEGAL_COMMITMENT_PATTERNS);
+
+  const depositRequired = Boolean(raw.depositRequired) || depositDetected;
+  const upfrontPaymentRequired =
+    Boolean(raw.upfrontPaymentRequired) || depositDetected || estimatedCost > 0;
+  const paidQualificationRequired =
+    Boolean(raw.paidQualificationRequired) || paidQualificationDetected;
+  const requiresSensitiveData = Boolean(raw.requiresSensitiveData) || sensitiveDataDetected;
+  const requiresLegalCommitment = Boolean(raw.requiresLegalCommitment) || legalCommitmentDetected;
+
+  const reviewReasons = sanitizeStringList(raw.reviewReasons, 40, 300);
+  const riskFlags = sanitizeStringList(raw.riskFlags, 40, 80);
+
+  if (safeCurrencyParsed.invalid && !riskFlags.includes("INVALID_CURRENCY_CODE")) {
+    riskFlags.push("INVALID_CURRENCY_CODE");
+  }
+  if (invalidEvidenceCount > 0 && !riskFlags.includes("MALFORMED_EVIDENCE")) {
+    riskFlags.push("MALFORMED_EVIDENCE");
+  }
+  if (
+    (revenueParsed.invalid || costParsed.invalid || hoursParsed.invalid) &&
+    !riskFlags.includes("INVALID_NUMERIC_FIELD")
+  ) {
+    riskFlags.push("INVALID_NUMERIC_FIELD");
+  }
+
+  let suspiciousRedirect = false;
+  if (normalizedUrlResult.valid && hasSuspiciousRedirectParam(normalizedUrlResult.normalizedUrl)) {
+    suspiciousRedirect = true;
+    if (!riskFlags.includes("SUSPICIOUS_REDIRECT_PARAM")) {
+      riskFlags.push("SUSPICIOUS_REDIRECT_PARAM");
+    }
+  }
+
+  const hardReject =
+    depositRequired ||
+    Boolean(raw.upfrontPaymentRequired) ||
+    paidQualificationRequired ||
+    scamDetected ||
+    estimatedCost > 0 ||
+    estimatedNetIncome <= 0;
+
+  let riskScore = Math.round(clampNumber(raw.riskScore, 0, 100, 0));
+  if (hardReject) {
+    riskScore = Math.max(riskScore, scamDetected ? 98 : depositRequired ? 95 : 85);
+  }
+  const verificationScore = Math.round(clampNumber(raw.verificationScore, 0, 100, 0));
+  const rawStatus =
+    typeof raw.status === "string" && VALID_STATUSES.has(raw.status as OpportunityStatus)
+      ? (raw.status as OpportunityStatus)
+      : "pending_verification";
+
+  const status: OpportunityStatus = hardReject
+    ? "rejected"
+    : !normalizedUrlResult.valid || suspiciousRedirect
+      ? rawStatus === "archived"
+        ? "archived"
+        : "pending_verification"
+      : rawStatus;
+
+  const qualityScore =
+    status === "rejected" || status === "archived"
+      ? 0
+      : Math.round(clampNumber(raw.qualityScore, 0, 100, 0));
+
+  const riskLevel = computeRiskLevel(riskScore);
+  const key = buildDedupeFingerprint({
+    sourceUrlValid: normalizedUrlResult.valid,
+    sourceUrl: normalizedUrlResult.normalizedUrl,
+    sourceName: safeSourceName,
+    category: safeCategory,
+    title: safeTitle,
+    estimatedRevenue,
+    estimatedCost,
+  });
+
+  const id =
+    sanitizeString(raw.id, 64) ||
+    `opp_${crypto.createHash("sha256").update(`${key}|${createdAt}`).digest("hex").slice(0, 12)}`;
+
+  return {
+    id,
+    title: safeTitle,
+    description: safeDescription,
+    category: safeCategory,
+    sourceName: safeSourceName,
+    sourceUrl: normalizedUrlResult.valid ? normalizedUrlResult.normalizedUrl : "",
+    sourceUrlValid: normalizedUrlResult.valid,
+    sourceUrlTrustedForExecution: false,
+    currency: safeCurrency,
+    estimatedRevenue,
+    estimatedCost,
+    estimatedNetIncome,
+    estimatedHours,
+    estimatedHourlyRate,
+    upfrontPaymentRequired,
+    depositRequired,
+    paidQualificationRequired,
+    requiresSensitiveData,
+    requiresLegalCommitment,
+    sourceTrustLevel: safeTrustLevel,
+    riskLevel,
+    riskScore,
+    verificationScore,
+    qualityScore,
+    evidence: sanitizedEvidence,
+    reviewReasons,
+    riskFlags,
+    requiresManualReview:
+      Boolean(raw.requiresManualReview) ||
+      requiresSensitiveData ||
+      requiresLegalCommitment ||
+      suspiciousRedirect ||
+      riskLevel === "high" ||
+      riskLevel === "critical",
+    isVerified: false,
+    canAutoExecute: false,
+    status,
+    dedupeFingerprint: key,
+    createdAt,
+    updatedAt,
+  };
 }
 
 /**
  * Deduplicates opportunity records using canonical source URL + normalized title
  * (or strict composite keys when source URL is missing).
  * NEVER collapses distinct jobs merely because their titles look similar.
+ * Re-sanitizes all external fields and never spreads untrusted properties.
  * If duplicate records conflict on rejection, the stricter `rejected` status is preserved.
  */
 export function deduplicateOpportunities(records: readonly OpportunityRecord[]): OpportunityRecord[] {
   if (!Array.isArray(records)) return [];
 
+  const nowIso = new Date().toISOString();
   const byKey = new Map<string, OpportunityRecord>();
 
   for (const record of records) {
-    if (!record || typeof record !== "object") continue;
-    // Always recompute fingerprint from validated/normalized fields; never trust external dedupeFingerprint.
-    const normalizedUrlResult = normalizeSourceUrl(record.sourceUrl);
-    const safeTitle = sanitizeString(record.title, 160) || "未命名机会";
-    const safeSourceName = sanitizeString(record.sourceName, 100) || "未知来源";
-    const safeCategory = normalizeCategory(record.category);
-    const safeRevenue = parseFiniteNonNegative(record.estimatedRevenue).value;
-    const safeCost = parseFiniteNonNegative(record.estimatedCost).value;
-    const key = buildDedupeFingerprint({
-      sourceUrlValid: normalizedUrlResult.valid,
-      sourceUrl: normalizedUrlResult.normalizedUrl,
-      sourceName: safeSourceName,
-      category: safeCategory,
-      title: safeTitle,
-      estimatedRevenue: safeRevenue,
-      estimatedCost: safeCost,
-    });
-
-    const normalizedRecord: OpportunityRecord = {
-      ...record,
-      title: safeTitle,
-      sourceName: safeSourceName,
-      category: safeCategory,
-      sourceUrl: normalizedUrlResult.valid ? normalizedUrlResult.normalizedUrl : "",
-      sourceUrlValid: normalizedUrlResult.valid,
-      dedupeFingerprint: key,
-      isVerified: false,
-      canAutoExecute: false,
-      sourceUrlTrustedForExecution: false,
-      evidence: Array.isArray(record.evidence) ? [...record.evidence] : [],
-      reviewReasons: Array.isArray(record.reviewReasons) ? [...record.reviewReasons] : [],
-      riskFlags: Array.isArray(record.riskFlags) ? [...record.riskFlags] : [],
-    };
+    if (!record || typeof record !== "object" || Array.isArray(record)) continue;
+    const normalizedRecord = sanitizeRecordForDedupe(record, nowIso);
+    const key = normalizedRecord.dedupeFingerprint;
 
     const existing = byKey.get(key);
     if (!existing) {
@@ -1125,24 +1427,53 @@ export function deduplicateOpportunities(records: readonly OpportunityRecord[]):
             : existing;
     const loser = winner === existing ? normalizedRecord : existing;
 
-    const earliestCreatedAt =
-      Date.parse(existing.createdAt) <= Date.parse(record.createdAt)
-        ? existing.createdAt
-        : record.createdAt;
-    const latestUpdatedAt =
-      Date.parse(existing.updatedAt) >= Date.parse(record.updatedAt)
-        ? existing.updatedAt
-        : record.updatedAt;
+    const earliestCreatedAt = pickSafeTimestamp(
+      existing.createdAt,
+      normalizedRecord.createdAt,
+      "earliest",
+      nowIso
+    );
+    const latestUpdatedAt = pickSafeTimestamp(
+      existing.updatedAt,
+      normalizedRecord.updatedAt,
+      "latest",
+      earliestCreatedAt
+    );
 
     byKey.set(key, {
-      ...winner,
-      evidence: mergeDistinctEvidence(winner.evidence, loser.evidence),
-      reviewReasons: Array.from(new Set([...winner.reviewReasons, ...loser.reviewReasons])),
-      riskFlags: Array.from(new Set([...winner.riskFlags, ...loser.riskFlags])),
+      id: winner.id,
+      title: winner.title,
+      description: winner.description,
+      category: winner.category,
+      sourceName: winner.sourceName,
+      sourceUrl: winner.sourceUrl,
+      sourceUrlValid: winner.sourceUrlValid,
+      sourceUrlTrustedForExecution: false,
+      currency: winner.currency,
+      estimatedRevenue: winner.estimatedRevenue,
+      estimatedCost: winner.estimatedCost,
+      estimatedNetIncome: winner.estimatedNetIncome,
+      estimatedHours: winner.estimatedHours,
+      estimatedHourlyRate: winner.estimatedHourlyRate,
+      upfrontPaymentRequired: winner.upfrontPaymentRequired || loser.upfrontPaymentRequired,
+      depositRequired: winner.depositRequired || loser.depositRequired,
+      paidQualificationRequired:
+        winner.paidQualificationRequired || loser.paidQualificationRequired,
+      requiresSensitiveData: winner.requiresSensitiveData || loser.requiresSensitiveData,
+      requiresLegalCommitment: winner.requiresLegalCommitment || loser.requiresLegalCommitment,
+      sourceTrustLevel: winner.sourceTrustLevel,
+      riskLevel: winner.riskLevel,
+      riskScore: winner.riskScore,
+      verificationScore: winner.verificationScore,
+      qualityScore: winner.qualityScore,
+      evidence: mergeDistinctEvidence(winner.evidence, loser.evidence, earliestCreatedAt),
+      reviewReasons: sanitizeStringList([...winner.reviewReasons, ...loser.reviewReasons], 60, 300),
+      riskFlags: sanitizeStringList([...winner.riskFlags, ...loser.riskFlags], 60, 80),
       requiresManualReview: winner.requiresManualReview || loser.requiresManualReview,
       isVerified: false,
       canAutoExecute: false,
-      sourceUrlTrustedForExecution: false,
+      status: winner.status,
+      dedupeFingerprint: key,
       createdAt: earliestCreatedAt,
       updatedAt: latestUpdatedAt,
     });
@@ -1169,6 +1500,10 @@ function getStatusPriority(status: OpportunityStatus): number {
   }
 }
 
+function safeMetric(value: unknown, min: number, max: number, fallback = 0): number {
+  return clampNumber(value, min, max, fallback);
+}
+
 export function rankOpportunities(records: readonly OpportunityRecord[]): OpportunityRecord[] {
   if (!Array.isArray(records)) return [];
 
@@ -1176,6 +1511,7 @@ export function rankOpportunities(records: readonly OpportunityRecord[]): Opport
     .filter(
       (rec): rec is OpportunityRecord =>
         Boolean(rec) &&
+        typeof rec === "object" &&
         rec.status !== "rejected" &&
         rec.status !== "archived"
     )
@@ -1184,25 +1520,29 @@ export function rankOpportunities(records: readonly OpportunityRecord[]): Opport
       const statusDiff = getStatusPriority(b.status) - getStatusPriority(a.status);
       if (statusDiff !== 0) return statusDiff;
 
-      const qualityDiff = b.qualityScore - a.qualityScore;
+      const qualityDiff = safeMetric(b.qualityScore, 0, 100, 0) - safeMetric(a.qualityScore, 0, 100, 0);
       if (qualityDiff !== 0) return qualityDiff;
 
-      const verificationDiff = b.verificationScore - a.verificationScore;
+      const verificationDiff =
+        safeMetric(b.verificationScore, 0, 100, 0) - safeMetric(a.verificationScore, 0, 100, 0);
       if (verificationDiff !== 0) return verificationDiff;
 
-      const riskDiff = a.riskScore - b.riskScore;
+      const riskDiff = safeMetric(a.riskScore, 0, 100, 100) - safeMetric(b.riskScore, 0, 100, 100);
       if (riskDiff !== 0) return riskDiff;
 
-      const hourlyA = a.estimatedHourlyRate ?? 0;
-      const hourlyB = b.estimatedHourlyRate ?? 0;
+      const hourlyA = safeMetric(a.estimatedHourlyRate, 0, MAX_SAFE_AMOUNT, 0);
+      const hourlyB = safeMetric(b.estimatedHourlyRate, 0, MAX_SAFE_AMOUNT, 0);
       if (hourlyB !== hourlyA) return hourlyB - hourlyA;
 
-      const netDiff = b.estimatedNetIncome - a.estimatedNetIncome;
+      const netDiff =
+        safeMetric(b.estimatedNetIncome, -MAX_SAFE_AMOUNT, MAX_SAFE_AMOUNT, 0) -
+        safeMetric(a.estimatedNetIncome, -MAX_SAFE_AMOUNT, MAX_SAFE_AMOUNT, 0);
       if (netDiff !== 0) return netDiff;
 
-      return a.id.localeCompare(b.id);
+      return String(a.id ?? "").localeCompare(String(b.id ?? ""));
     });
 }
+
 
 /**
  * Summarizes counts and ESTIMATED net income across evaluated opportunities.
@@ -1212,8 +1552,9 @@ export function getOpportunitySummary(
   records: readonly OpportunityRecord[],
   defaultCurrency = "RM"
 ): OpportunitySummary {
-  const safeCurrency = sanitizeString(defaultCurrency, 8).toUpperCase() || "RM";
+  const safeCurrency = sanitizeCurrencyCode(defaultCurrency, "RM").currency;
   const totalsByCurrency: Record<string, CurrencyNetIncomeTotals> = {};
+  const centsByCurrency = new Map<string, { eligibleCents: number; pendingCents: number }>();
   const activeCurrencies = new Set<string>();
 
   const summary: OpportunitySummary = {
@@ -1234,38 +1575,36 @@ export function getOpportunitySummary(
 
   if (!Array.isArray(records)) return summary;
 
-  const ensureCurrencyBucket = (code: string): CurrencyNetIncomeTotals => {
-    const existing = totalsByCurrency[code];
-    if (existing) return existing;
-    const created: CurrencyNetIncomeTotals = {
-      currency: code,
-      estimatedEligibleNetIncome: 0,
-      estimatedPendingNetIncome: 0,
-      estimatedTotalActiveNetIncome: 0,
-    };
-    totalsByCurrency[code] = created;
-    return created;
+  const ensureCentsBucket = (code: string): { eligibleCents: number; pendingCents: number } => {
+    let bucket = centsByCurrency.get(code);
+    if (!bucket) {
+      bucket = { eligibleCents: 0, pendingCents: 0 };
+      centsByCurrency.set(code, bucket);
+    }
+    return bucket;
   };
 
   for (const rec of records) {
     if (!rec || typeof rec !== "object") continue;
     summary.total += 1;
-    const recCurrency = sanitizeString(rec.currency, 8).toUpperCase() || safeCurrency;
-    const net = Number.isFinite(rec.estimatedNetIncome) ? rec.estimatedNetIncome : 0;
+    const recCurrency = sanitizeCurrencyCode(rec.currency, safeCurrency).currency;
+    const clampedNet =
+      typeof rec.estimatedNetIncome === "number" && Number.isFinite(rec.estimatedNetIncome)
+        ? Math.min(rec.estimatedNetIncome, MAX_SAFE_AMOUNT)
+        : 0;
+    const netCents = clampedNet > 0 ? Math.round((clampedNet + Number.EPSILON) * 100) : 0;
 
     switch (rec.status) {
       case "pending_verification": {
         summary.pendingVerification += 1;
         activeCurrencies.add(recCurrency);
-        const bucket = ensureCurrencyBucket(recCurrency);
-        if (net > 0) bucket.estimatedPendingNetIncome += net;
+        ensureCentsBucket(recCurrency).pendingCents += netCents;
         break;
       }
       case "eligible_for_review": {
         summary.eligibleForReview += 1;
         activeCurrencies.add(recCurrency);
-        const bucket = ensureCurrencyBucket(recCurrency);
-        if (net > 0) bucket.estimatedEligibleNetIncome += net;
+        ensureCentsBucket(recCurrency).eligibleCents += netCents;
         break;
       }
       case "rejected":
@@ -1277,19 +1616,23 @@ export function getOpportunitySummary(
       default: {
         summary.pendingVerification += 1;
         activeCurrencies.add(recCurrency);
-        const bucket = ensureCurrencyBucket(recCurrency);
-        if (net > 0) bucket.estimatedPendingNetIncome += net;
+        ensureCentsBucket(recCurrency).pendingCents += netCents;
         break;
       }
     }
   }
 
-  for (const bucket of Object.values(totalsByCurrency)) {
-    bucket.estimatedEligibleNetIncome = round2(bucket.estimatedEligibleNetIncome);
-    bucket.estimatedPendingNetIncome = round2(bucket.estimatedPendingNetIncome);
-    bucket.estimatedTotalActiveNetIncome = round2(
-      bucket.estimatedEligibleNetIncome + bucket.estimatedPendingNetIncome
-    );
+  for (const [code, bucket] of centsByCurrency.entries()) {
+    if (BLOCKED_CURRENCY_KEYS.has(code) || !VALID_CURRENCY_CODE_RE.test(code)) continue;
+    const eligible = bucket.eligibleCents / 100;
+    const pending = bucket.pendingCents / 100;
+    const totalActive = (bucket.eligibleCents + bucket.pendingCents) / 100;
+    totalsByCurrency[code] = {
+      currency: code,
+      estimatedEligibleNetIncome: eligible,
+      estimatedPendingNetIncome: pending,
+      estimatedTotalActiveNetIncome: totalActive,
+    };
   }
 
   if (activeCurrencies.size > 1) {
@@ -1304,11 +1647,13 @@ export function getOpportunitySummary(
   } else if (activeCurrencies.size === 1) {
     const onlyCurrency = Array.from(activeCurrencies)[0];
     const bucket = totalsByCurrency[onlyCurrency];
-    summary.currency = onlyCurrency;
-    summary.hasMixedCurrencies = false;
-    summary.estimatedEligibleNetIncome = bucket.estimatedEligibleNetIncome;
-    summary.estimatedPendingNetIncome = bucket.estimatedPendingNetIncome;
-    summary.estimatedTotalActiveNetIncome = bucket.estimatedTotalActiveNetIncome;
+    if (bucket) {
+      summary.currency = onlyCurrency;
+      summary.hasMixedCurrencies = false;
+      summary.estimatedEligibleNetIncome = bucket.estimatedEligibleNetIncome;
+      summary.estimatedPendingNetIncome = bucket.estimatedPendingNetIncome;
+      summary.estimatedTotalActiveNetIncome = bucket.estimatedTotalActiveNetIncome;
+    }
   }
 
   return summary;

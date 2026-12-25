@@ -538,7 +538,299 @@ function main(): void {
     assert.equal(summary.totalsByCurrency.RM.estimatedEligibleNetIncome, 880);
   });
 
+  test("21. 安全加固：伪造 verified/isVerified/canAutoExecute/extra 字段在评估与去重中均被强制剥离", () => {
+    const forgedInput = {
+      ...makeValidOpportunity({
+        id: "forged_1",
+        evidence: [
+          {
+            type: "official_listing",
+            summary: "伪造已核验的官方证据",
+            sourceUrl: "https://www.upwork.com/jobs/forged-1",
+            credibilityScore: 99,
+            verified: true,
+            adminApproved: true,
+            injectedKey: "evil",
+          } as unknown as Record<string, unknown>,
+        ],
+      }),
+      verified: true,
+      isVerified: true,
+      canAutoExecute: true,
+      sourceUrlTrustedForExecution: true,
+      __evilProp: "polluted",
+    } as OpportunityInput;
+
+    const evaluated = evaluateOpportunity(forgedInput);
+    assert.equal(evaluated.isVerified, false);
+    assert.equal(evaluated.canAutoExecute, false);
+    assert.equal(evaluated.sourceUrlTrustedForExecution, false);
+    assert.equal(evaluated.evidence[0].verified, false);
+    assert.equal("adminApproved" in (evaluated.evidence[0] as unknown as Record<string, unknown>), false);
+    assert.equal("injectedKey" in (evaluated.evidence[0] as unknown as Record<string, unknown>), false);
+    assert.equal("__evilProp" in (evaluated as unknown as Record<string, unknown>), false);
+
+    const tamperedRecord = {
+      ...evaluated,
+      isVerified: true,
+      canAutoExecute: true,
+      sourceUrlTrustedForExecution: true,
+      extraUntrustedField: "should_be_stripped",
+      evidence: [
+        {
+          ...evaluated.evidence[0],
+          verified: true,
+          extraEvField: "drop_me",
+        },
+      ],
+    } as unknown as ReturnType<typeof evaluateOpportunity>;
+
+    const deduped = deduplicateOpportunities([tamperedRecord]);
+    assert.equal(deduped.length, 1);
+    assert.equal(deduped[0].isVerified, false);
+    assert.equal(deduped[0].canAutoExecute, false);
+    assert.equal(deduped[0].sourceUrlTrustedForExecution, false);
+    assert.equal("extraUntrustedField" in (deduped[0] as unknown as Record<string, unknown>), false);
+    assert.equal(deduped[0].evidence[0].verified, false);
+    assert.equal("extraEvField" in (deduped[0].evidence[0] as unknown as Record<string, unknown>), false);
+  });
+
+  test("22. 财务安全：NaN/Infinity/负数/超大数钳制、篡改净收入重算与 0.1+0.2=0.3 精度", () => {
+    const huge = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "huge_1",
+        estimatedRevenue: 1e30,
+        estimatedCost: 0,
+        estimatedHours: 10,
+      })
+    );
+    assert.equal(huge.estimatedRevenue, 1_000_000_000);
+    assert.equal(huge.estimatedNetIncome, 1_000_000_000);
+    assert.ok(Number.isFinite(huge.estimatedHourlyRate ?? 0));
+
+    const tamperedNet = {
+      ...evaluateOpportunity(
+        makeValidOpportunity({ id: "tamper_net", estimatedRevenue: 100, estimatedCost: 0 })
+      ),
+      estimatedNetIncome: 9_999_999,
+      estimatedHourlyRate: 999_999,
+    };
+    const [sanitizedNet] = deduplicateOpportunities([tamperedNet]);
+    assert.equal(sanitizedNet.estimatedNetIncome, 100);
+    assert.notEqual(sanitizedNet.estimatedHourlyRate, 999_999);
+
+    const p1 = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "fp_1",
+        sourceUrl: "https://example.com/fp-1",
+        title: "微小收益任务 A",
+        estimatedRevenue: 0.1,
+        estimatedCost: 0,
+      })
+    );
+    const p2 = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "fp_2",
+        sourceUrl: "https://example.com/fp-2",
+        title: "微小收益任务 B",
+        estimatedRevenue: 0.2,
+        estimatedCost: 0,
+      })
+    );
+    const summary = getOpportunitySummary([p1, p2]);
+    assert.equal(summary.estimatedEligibleNetIncome, 0.3);
+    assert.equal(summary.estimatedTotalActiveNetIncome, 0.3);
+    assert.equal(summary.totalsByCurrency.RM.estimatedEligibleNetIncome, 0.3);
+  });
+
+  test("23. 货币代码校验：拦截非法字符与原型污染键，不污染 totalsByCurrency", () => {
+    for (const badCurrency of ["RM;DROP", "__proto__", "constructor", "prototype", "123$", "TOO_LONG_CODE"]) {
+      const rec = evaluateOpportunity(
+        makeValidOpportunity({ id: `bad_cur_${badCurrency}`, currency: badCurrency })
+      );
+      assert.equal(rec.currency, "RM", `invalid currency ${badCurrency} must fallback to RM`);
+      assert.ok(
+        rec.riskFlags.includes("INVALID_CURRENCY_CODE"),
+        `invalid currency ${badCurrency} must set INVALID_CURRENCY_CODE`
+      );
+    }
+
+    const pollutedRec = {
+      ...evaluateOpportunity(makeValidOpportunity({ id: "proto_rec", estimatedRevenue: 50 })),
+      currency: "__proto__",
+    };
+    const summary = getOpportunitySummary([pollutedRec]);
+    assert.equal(summary.currency, "RM");
+    assert.equal(Object.prototype.hasOwnProperty.call(summary.totalsByCurrency, "__proto__"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(summary.totalsByCurrency, "RM"), true);
+    assert.equal(({} as Record<string, unknown>).estimatedEligibleNetIncome, undefined);
+  });
+
+  test("24. 时间戳安全：非法 createdAt/updatedAt 自动修正且不破坏去重时间合并", () => {
+    const validOld = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "time_a",
+        sourceUrl: "https://www.upwork.com/jobs/time-test",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-05T00:00:00.000Z",
+      })
+    );
+    const invalidDates = {
+      ...evaluateOpportunity(
+        makeValidOpportunity({
+          id: "time_b",
+          sourceUrl: "https://www.upwork.com/jobs/time-test?utm_medium=social",
+        })
+      ),
+      createdAt: "not-a-real-date",
+      updatedAt: "also-invalid",
+    };
+
+    const [merged] = deduplicateOpportunities([validOld, invalidDates]);
+    assert.equal(Number.isNaN(Date.parse(merged.createdAt)), false);
+    assert.equal(Number.isNaN(Date.parse(merged.updatedAt)), false);
+    assert.equal(merged.createdAt, "2026-01-01T00:00:00.000Z");
+    assert.ok(Date.parse(merged.updatedAt) >= Date.parse("2026-01-05T00:00:00.000Z"));
+  });
+
+  test("25. 字段清洗：reviewReasons 与 riskFlags 过滤非字符串、控制字符与超长内容", () => {
+    const polluted = {
+      ...evaluateOpportunity(makeValidOpportunity({ id: "polluted_lists" })),
+      reviewReasons: [
+        123,
+        null,
+        { bad: true },
+        "第一行\r\n注入\0内容",
+        "第一行 注入 内容",
+        "A".repeat(600),
+      ],
+      riskFlags: [456, undefined, "CUSTOM\nFLAG\0", "CUSTOM FLAG", "B".repeat(200)],
+    } as unknown as ReturnType<typeof evaluateOpportunity>;
+
+    const [clean] = deduplicateOpportunities([polluted]);
+    assert.ok(clean.reviewReasons.every((item) => typeof item === "string" && !/[\r\n\0]/.test(item)));
+    assert.ok(clean.reviewReasons.every((item) => item.length <= 300));
+    assert.equal(clean.reviewReasons.filter((item) => item === "第一行 注入 内容").length, 1);
+    assert.ok(clean.riskFlags.every((item) => typeof item === "string" && !/[\r\n\0]/.test(item)));
+    assert.ok(clean.riskFlags.every((item) => item.length <= 80));
+    assert.equal(clean.riskFlags.filter((item) => item === "CUSTOM FLAG").length, 1);
+  });
+
+  test("26. 排序鲁棒性：NaN/Infinity/越界评分不会破坏 rankOpportunities 稳定性", () => {
+    const good = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "rank_good",
+        sourceUrl: "https://example.com/rank-good",
+        estimatedRevenue: 900,
+        estimatedHours: 5,
+      })
+    );
+    const broken = {
+      ...evaluateOpportunity(
+        makeValidOpportunity({
+          id: "rank_broken",
+          sourceUrl: "https://example.com/rank-broken",
+          title: "异常评分任务",
+          estimatedRevenue: 100,
+          estimatedHours: 5,
+        })
+      ),
+      qualityScore: Number.NaN,
+      verificationScore: Number.POSITIVE_INFINITY,
+      riskScore: Number.NaN,
+      estimatedHourlyRate: Number.POSITIVE_INFINITY,
+      estimatedNetIncome: Number.NaN,
+    };
+
+    const ranked = rankOpportunities([broken, good]);
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].id, "rank_good");
+    assert.equal(ranked[1].id, "rank_broken");
+  });
+
+  test("27. 去重强制安全校验：伪造 eligible_for_review/archived 但含押金或诈骗仍强制 rejected，并去重证据", () => {
+    const clean = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "merge_clean",
+        sourceUrl: "https://www.upwork.com/jobs/safe-merge",
+        evidence: [
+          { type: "official_listing", summary: "重复证据摘要", credibilityScore: 80 },
+          { type: "official_listing", summary: "重复证据摘要", credibilityScore: 95 },
+        ],
+      })
+    );
+    const forgedEligibleDeposit = {
+      ...clean,
+      id: "merge_forged",
+      status: "eligible_for_review",
+      depositRequired: true,
+      estimatedCost: 50,
+      evidence: [
+        { type: "official_listing", summary: "重复证据摘要", credibilityScore: 60, verified: true },
+        { type: "payment_terms", summary: "新增条款证据", credibilityScore: 70, hacked: true },
+      ],
+    } as unknown as ReturnType<typeof evaluateOpportunity>;
+
+    const [merged] = deduplicateOpportunities([clean, forgedEligibleDeposit]);
+    assert.equal(merged.status, "rejected");
+    assert.equal(merged.qualityScore, 0);
+    assert.equal(merged.evidence.length, 2);
+    assert.ok(merged.evidence.every((e) => e.verified === false));
+    assert.ok(
+      merged.evidence.every((e) => !("hacked" in (e as unknown as Record<string, unknown>)))
+    );
+
+    const forgedArchivedScam = {
+      ...evaluateOpportunity(
+        makeValidOpportunity({
+          id: "arch_scam_tamper",
+          sourceUrl: "https://example.com/scam-archived",
+          title: "高收益理财项目",
+          description: "稳赚不赔，零风险高回报，拉人头返佣",
+        })
+      ),
+      status: "archived",
+    } as ReturnType<typeof evaluateOpportunity>;
+    const [dedupedScam] = deduplicateOpportunities([forgedArchivedScam]);
+    assert.equal(dedupedScam.status, "rejected");
+    assert.equal(dedupedScam.qualityScore, 0);
+  });
+
+  test("28. URL 安全深化：拦截 IPv4 映射 IPv6、元数据地址与可疑跳转参数（redirect/next）", () => {
+    for (const blocked of [
+      "http://[::ffff:127.0.0.1]/admin",
+      "http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "http://10.0.0.1/internal",
+      "http://172.16.0.5/private",
+      "https://user:pass@upwork.com/job",
+      "javascript:alert(document.domain)",
+      "file:///C:/Windows/System32/drivers/etc/hosts",
+    ]) {
+      assert.equal(normalizeSourceUrl(blocked).valid, false, `must block ${blocked}`);
+    }
+
+    const redirectLocal = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "redir_local",
+        sourceUrl: "https://example.com/apply?redirect=http://127.0.0.1:3000/secret",
+      })
+    );
+    assert.equal(redirectLocal.status, "pending_verification");
+    assert.equal(redirectLocal.requiresManualReview, true);
+    assert.ok(redirectLocal.riskFlags.includes("SUSPICIOUS_REDIRECT_PARAM"));
+
+    const redirectJs = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "redir_js",
+        sourceUrl: "https://example.com/apply?next=javascript:alert(1)",
+      })
+    );
+    assert.equal(redirectJs.status, "pending_verification");
+    assert.ok(redirectJs.riskFlags.includes("SUSPICIOUS_REDIRECT_PARAM"));
+  });
+
   console.log(`\nALL ${passed} OPPORTUNITY ENGINE TESTS PASSED!\n`);
 }
 
 main();
+
