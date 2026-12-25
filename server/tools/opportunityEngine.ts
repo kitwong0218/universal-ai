@@ -252,6 +252,24 @@ const BLOCKED_CURRENCY_KEYS = new Set(["__PROTO__", "CONSTRUCTOR", "PROTOTYPE"])
 const VALID_CURRENCY_CODE_RE = /^[A-Z]{2,6}$/;
 const MAX_SAFE_AMOUNT = 1_000_000_000;
 
+function hasOwn(obj: unknown, key: string): boolean {
+  return obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function getOwn<T = unknown>(obj: unknown, key: string): T | undefined {
+  if (!hasOwn(obj, key)) return undefined;
+  return (obj as Record<string, T>)[key];
+}
+
+function hasDangerousOwnKeys(obj: unknown): boolean {
+  if (!obj || typeof obj !== "object") return false;
+  return (
+    Object.prototype.hasOwnProperty.call(obj, "__proto__") ||
+    Object.prototype.hasOwnProperty.call(obj, "constructor") ||
+    Object.prototype.hasOwnProperty.call(obj, "prototype")
+  );
+}
+
 const DEPOSIT_OR_UPFRONT_PATTERNS: RegExp[] = [
   /押金/,
   /保证金/,
@@ -566,12 +584,10 @@ function normalizeCategory(raw: unknown): OpportunityCategory {
   return "other_zero_cost";
 }
 
-function normalizeTrustLevel(raw: unknown): SourceTrustLevel {
-  if (typeof raw === "string") {
-    const clean = raw.trim().toLowerCase() as SourceTrustLevel;
-    if (VALID_TRUST_LEVELS.has(clean)) return clean;
-  }
-  return "unknown";
+function hasClaimedElevatedTrustLevel(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const clean = raw.trim().toLowerCase();
+  return clean !== "" && clean !== "unknown";
 }
 
 /**
@@ -687,51 +703,73 @@ export function normalizeSourceUrl(rawUrl: unknown): NormalizedSourceUrlResult {
 function sanitizeEvidenceList(rawEvidence: unknown, fallbackTime: string): {
   evidence: OpportunityEvidence[];
   invalidCount: number;
+  untrustedTypeCount: number;
+  untrustedCredibilityCount: number;
+  suspiciousUrlCount: number;
 } {
   if (!Array.isArray(rawEvidence)) {
-    return { evidence: [], invalidCount: rawEvidence === undefined || rawEvidence === null ? 0 : 1 };
+    return {
+      evidence: [],
+      invalidCount: rawEvidence === undefined || rawEvidence === null ? 0 : 1,
+      untrustedTypeCount: 0,
+      untrustedCredibilityCount: 0,
+      suspiciousUrlCount: 0,
+    };
   }
 
   const evidence: OpportunityEvidence[] = [];
   let invalidCount = 0;
+  let untrustedTypeCount = 0;
+  let untrustedCredibilityCount = 0;
+  let suspiciousUrlCount = 0;
 
   for (const entry of rawEvidence.slice(0, 30)) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
       invalidCount += 1;
       continue;
     }
-    const obj = entry as Record<string, unknown>;
-    const summary = sanitizeString(obj.summary, 400);
+    const summary = sanitizeString(getOwn(entry, "summary"), 400);
     if (!summary) {
       invalidCount += 1;
       continue;
     }
 
-    const rawType = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "other";
-    const type: EvidenceType = VALID_EVIDENCE_TYPES.has(rawType as EvidenceType)
-      ? (rawType as EvidenceType)
-      : "other";
+    // SECURITY: External evidence is strictly untrusted pending material.
+    // Never trust caller-supplied evidence `type` or `credibilityScore`.
+    const rawType = getOwn(entry, "type");
+    if (typeof rawType === "string" && rawType.trim() !== "" && rawType.trim().toLowerCase() !== "other") {
+      untrustedTypeCount += 1;
+    }
+    const type: EvidenceType = "other";
+
+    const rawCredibility = getOwn(entry, "credibilityScore");
+    if (rawCredibility !== undefined && rawCredibility !== null && rawCredibility !== "") {
+      untrustedCredibilityCount += 1;
+    }
 
     let sourceUrl: string | undefined;
     let sourceUrlValid: boolean | undefined;
-    if (obj.sourceUrl !== undefined && obj.sourceUrl !== null && String(obj.sourceUrl).trim() !== "") {
-      const checked = normalizeSourceUrl(obj.sourceUrl);
+    let hasSuspiciousRedirect = false;
+    const rawSourceUrl = getOwn(entry, "sourceUrl");
+    if (rawSourceUrl !== undefined && rawSourceUrl !== null && String(rawSourceUrl).trim() !== "") {
+      const checked = normalizeSourceUrl(rawSourceUrl);
       sourceUrlValid = checked.valid;
-      sourceUrl = checked.valid ? checked.normalizedUrl : undefined;
+      if (checked.valid) {
+        hasSuspiciousRedirect = hasSuspiciousRedirectParam(checked.normalizedUrl);
+        if (hasSuspiciousRedirect) {
+          suspiciousUrlCount += 1;
+        }
+        sourceUrl = checked.normalizedUrl;
+      } else {
+        sourceUrl = undefined;
+      }
     }
 
-    const defaultCredibility =
-      type === "official_listing" || type === "payment_terms"
-        ? 70
-        : type === "platform_profile" || type === "contract_draft"
-          ? 60
-          : type === "community_review"
-            ? 45
-            : 30;
+    // Internal-only credibility baseline for unverified external material (never trusts caller score).
+    const credibilityScore = sourceUrlValid === true && !hasSuspiciousRedirect ? 25 : 10;
 
-    const credibilityScore = clampNumber(obj.credibilityScore, 0, 100, defaultCredibility);
     const id =
-      sanitizeString(obj.id, 64) ||
+      sanitizeString(getOwn(entry, "id"), 64) ||
       `ev_${crypto.createHash("sha256").update(`${type}|${summary}|${sourceUrl ?? ""}`).digest("hex").slice(0, 10)}`;
 
     evidence.push({
@@ -743,11 +781,17 @@ function sanitizeEvidenceList(rawEvidence: unknown, fallbackTime: string): {
       credibilityScore,
       // Evidence submitted into the evaluation engine is never self-certified as verified.
       verified: false,
-      capturedAt: normalizeIsoTimestamp(obj.capturedAt, fallbackTime),
+      capturedAt: normalizeIsoTimestamp(getOwn(entry, "capturedAt"), fallbackTime),
     });
   }
 
-  return { evidence, invalidCount };
+  return {
+    evidence,
+    invalidCount,
+    untrustedTypeCount,
+    untrustedCredibilityCount,
+    suspiciousUrlCount,
+  };
 }
 
 function normalizeTitleKey(title: string): string {
@@ -877,29 +921,38 @@ export function evaluateOpportunity(
 ): OpportunityRecord {
   const cfg = resolveConfig(config);
   const nowIso = new Date().toISOString();
-  const safeInput: OpportunityInput =
-    input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const rawIsObject = Boolean(input) && typeof input === "object" && !Array.isArray(input);
+  const safeInput: unknown = rawIsObject ? input : {};
+  const prototypePollutionAttempt = hasDangerousOwnKeys(safeInput);
 
-  const title = sanitizeString(safeInput.title, 160) || "未命名机会";
-  const description = sanitizeString(safeInput.description, 2000);
-  const category = normalizeCategory(safeInput.category);
-  const sourceName = sanitizeString(safeInput.sourceName, 100) || "未知来源";
-  const currencyParsed = sanitizeCurrencyCode(safeInput.currency, cfg.defaultCurrency);
+  const title = sanitizeString(getOwn(safeInput, "title"), 160) || "未命名机会";
+  const description = sanitizeString(getOwn(safeInput, "description"), 2000);
+  const category = normalizeCategory(getOwn(safeInput, "category"));
+  const sourceName = sanitizeString(getOwn(safeInput, "sourceName"), 100) || "未知来源";
+  const currencyParsed = sanitizeCurrencyCode(getOwn(safeInput, "currency"), cfg.defaultCurrency);
   const currency = currencyParsed.currency;
-  const sourceTrustLevel = normalizeTrustLevel(safeInput.sourceTrustLevel);
 
-  const createdAt = normalizeIsoTimestamp(safeInput.createdAt, nowIso);
-  const updatedAt = normalizeIsoTimestamp(safeInput.updatedAt, nowIso);
+  // SECURITY: Never trust caller-supplied `sourceTrustLevel`. Always force "unknown"
+  // until independently verified by a trusted reviewer outside this offline engine.
+  const rawTrustLevel = getOwn(safeInput, "sourceTrustLevel");
+  const claimedSourceTrustIgnored = hasClaimedElevatedTrustLevel(rawTrustLevel);
+  const sourceTrustLevel: SourceTrustLevel = "unknown";
 
-  const urlResult = normalizeSourceUrl(safeInput.sourceUrl);
-  const { evidence, invalidCount: invalidEvidenceCount } = sanitizeEvidenceList(
-    safeInput.evidence,
-    nowIso
-  );
+  const createdAt = normalizeIsoTimestamp(getOwn(safeInput, "createdAt"), nowIso);
+  const updatedAt = normalizeIsoTimestamp(getOwn(safeInput, "updatedAt"), nowIso);
 
-  const revenueParsed = parseFiniteNonNegative(safeInput.estimatedRevenue);
-  const costParsed = parseFiniteNonNegative(safeInput.estimatedCost);
-  const hoursParsed = parseFiniteNonNegative(safeInput.estimatedHours);
+  const urlResult = normalizeSourceUrl(getOwn(safeInput, "sourceUrl"));
+  const {
+    evidence,
+    invalidCount: invalidEvidenceCount,
+    untrustedTypeCount: untrustedEvidenceTypeCount,
+    untrustedCredibilityCount: untrustedEvidenceCredibilityCount,
+    suspiciousUrlCount: suspiciousEvidenceUrlCount,
+  } = sanitizeEvidenceList(getOwn(safeInput, "evidence"), nowIso);
+
+  const revenueParsed = parseFiniteNonNegative(getOwn(safeInput, "estimatedRevenue"));
+  const costParsed = parseFiniteNonNegative(getOwn(safeInput, "estimatedCost"));
+  const hoursParsed = parseFiniteNonNegative(getOwn(safeInput, "estimatedHours"));
 
   const estimatedRevenue = revenueParsed.value;
   const estimatedCost = costParsed.value;
@@ -921,14 +974,14 @@ export function evaluateOpportunity(
   const sensitiveDataDetected = matchesNonNegated(combinedText, SENSITIVE_DATA_PATTERNS);
   const legalCommitmentDetected = matchesNonNegated(combinedText, LEGAL_COMMITMENT_PATTERNS);
 
-  const depositRequired = Boolean(safeInput.depositRequired) || depositDetected;
+  const depositRequired = Boolean(getOwn(safeInput, "depositRequired")) || depositDetected;
   const upfrontPaymentRequired =
-    Boolean(safeInput.upfrontPaymentRequired) || depositDetected || estimatedCost > 0;
+    Boolean(getOwn(safeInput, "upfrontPaymentRequired")) || depositDetected || estimatedCost > 0;
   const paidQualificationRequired =
-    Boolean(safeInput.paidQualificationRequired) || paidQualificationDetected;
-  const requiresSensitiveData = Boolean(safeInput.requiresSensitiveData) || sensitiveDataDetected;
+    Boolean(getOwn(safeInput, "paidQualificationRequired")) || paidQualificationDetected;
+  const requiresSensitiveData = Boolean(getOwn(safeInput, "requiresSensitiveData")) || sensitiveDataDetected;
   const requiresLegalCommitment =
-    Boolean(safeInput.requiresLegalCommitment) || legalCommitmentDetected;
+    Boolean(getOwn(safeInput, "requiresLegalCommitment")) || legalCommitmentDetected;
 
   const reviewReasons: string[] = [];
   const riskFlags: string[] = [];
@@ -936,10 +989,71 @@ export function evaluateOpportunity(
   let hardReject = false;
   let requiresManualReview = false;
 
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
+  if (!rawIsObject) {
     riskFlags.push("INVALID_INPUT");
     reviewReasons.push("输入对象无效或为空，已按待验证异常记录处理。");
     riskScore += 45;
+  }
+
+  if (prototypePollutionAttempt) {
+    requiresManualReview = true;
+    riskFlags.push("PROTOTYPE_POLLUTION_KEY_IGNORED");
+    reviewReasons.push("检测到危险对象键（__proto__/constructor/prototype），已安全隔离忽略。");
+    riskScore += 40;
+  }
+
+  if (claimedSourceTrustIgnored) {
+    requiresManualReview = true;
+    riskFlags.push("UNTRUSTED_SOURCE_LEVEL_IGNORED");
+    reviewReasons.push("安全策略：已忽略外部声明的来源可信等级，强制按 unknown 处理，需独立核实。");
+  }
+
+  if (
+    getOwn(safeInput, "isVerified") === true ||
+    getOwn(safeInput, "verified") === true ||
+    getOwn(safeInput, "canAutoExecute") === true ||
+    getOwn(safeInput, "sourceUrlTrustedForExecution") === true
+  ) {
+    requiresManualReview = true;
+    riskFlags.push("UNTRUSTED_VERIFY_CLAIM_IGNORED");
+    reviewReasons.push("安全策略：已忽略外部自称的已验证或可自动执行标记。");
+  }
+
+  const rawRequestedStatus = getOwn(safeInput, "status");
+  if (rawRequestedStatus === "eligible_for_review") {
+    requiresManualReview = true;
+    riskFlags.push("UNTRUSTED_IMPORTED_STATUS_IGNORED");
+    reviewReasons.push("安全策略：外部输入不得直接指定 eligible_for_review 状态。");
+  }
+
+  if (
+    hasOwn(safeInput, "verificationScore") ||
+    hasOwn(safeInput, "qualityScore") ||
+    hasOwn(safeInput, "riskScore")
+  ) {
+    riskFlags.push("UNTRUSTED_IMPORTED_SCORE_IGNORED");
+    reviewReasons.push("安全策略：已忽略外部传入评分，所有评分均由内部规则重新计算。");
+  }
+
+  if (untrustedEvidenceTypeCount > 0) {
+    riskFlags.push("UNTRUSTED_EVIDENCE_TYPE_IGNORED");
+    reviewReasons.push(
+      `安全策略：已忽略 ${untrustedEvidenceTypeCount} 条外部证据声明的类型，统一按待核查材料（other）处理。`
+    );
+  }
+
+  if (untrustedEvidenceCredibilityCount > 0) {
+    riskFlags.push("UNTRUSTED_EVIDENCE_CREDIBILITY_IGNORED");
+    reviewReasons.push(
+      `安全策略：已忽略 ${untrustedEvidenceCredibilityCount} 条外部证据自报的可信度分数，改由内部规则重算。`
+    );
+  }
+
+  if (suspiciousEvidenceUrlCount > 0) {
+    requiresManualReview = true;
+    riskFlags.push("SUSPICIOUS_EVIDENCE_URL");
+    riskScore += 15;
+    reviewReasons.push(`检测到 ${suspiciousEvidenceUrlCount} 条证据 URL 含可疑跳转参数，需人工核查。`);
   }
 
   if (title === "未命名机会") {
@@ -967,7 +1081,7 @@ export function evaluateOpportunity(
   }
 
   // Hard Rejection Rules (RM 0 & anti-scam core principles)
-  if (depositRequired || Boolean(safeInput.upfrontPaymentRequired) || depositDetected) {
+  if (depositRequired || Boolean(getOwn(safeInput, "upfrontPaymentRequired")) || depositDetected) {
     hardReject = true;
     riskScore = Math.max(riskScore, 95);
     riskFlags.push("DEPOSIT_OR_UPFRONT_REQUIRED");
@@ -1102,37 +1216,30 @@ export function evaluateOpportunity(
   riskScore = Math.round(clampNumber(riskScore, 0, 100, 0));
   const riskLevel = computeRiskLevel(riskScore);
 
-  // Determine final status cleanly: hard safety rejections ALWAYS override `archived`.
+  // Determine final status cleanly:
+  // - Hard safety rejections ALWAYS override everything (including `archived`).
+  // - Unverified external records (`sourceTrustLevel === "unknown"`) can NEVER enter `eligible_for_review`.
   let status: OpportunityStatus;
   if (hardReject) {
     status = "rejected";
-    if (safeInput.status === "archived") {
+    if (rawRequestedStatus === "archived") {
       riskFlags.push("ARCHIVED_REJECTED_OVERRIDE");
       reviewReasons.push(
         "安全优先：记录虽标记为 archived，但触发硬性拒绝条件，强制保留 rejected 状态。"
       );
     }
-  } else if (safeInput.status === "archived") {
+  } else if (rawRequestedStatus === "archived") {
     status = "archived";
     reviewReasons.push("记录已归档，不参与排序与后续审核队列。");
-  } else if (
-    !urlResult.valid ||
-    (cfg.requireEvidenceForReview && evidence.length === 0) ||
-    verificationScore < cfg.minVerificationScore ||
-    requiresManualReview ||
-    riskLevel === "high" ||
-    riskLevel === "critical" ||
-    sourceTrustLevel === "unknown"
-  ) {
+  } else {
     status = "pending_verification";
     if (riskLevel === "high" || riskLevel === "critical") {
       reviewReasons.push("高风险机会不得自动执行，已进入人工待验证状态。");
+    } else {
+      reviewReasons.push(
+        "状态说明：外部机会与证据尚未经过独立核实，sourceTrustLevel 保持 unknown，已放入 pending_verification 待核查队列且禁止自动执行。"
+      );
     }
-  } else {
-    status = "eligible_for_review";
-    reviewReasons.push(
-      "状态说明：eligible_for_review 仅表示通过初筛可进入下一步人工审核，不代表机会已确认真实或可直接执行。"
-    );
   }
 
   if (estimatedHours <= 0 && status !== "rejected") {
@@ -1158,7 +1265,7 @@ export function evaluateOpportunity(
   });
 
   const id =
-    sanitizeString(safeInput.id, 64) ||
+    sanitizeString(getOwn(safeInput, "id"), 64) ||
     `opp_${crypto.createHash("sha256").update(`${dedupeFingerprint}|${createdAt}`).digest("hex").slice(0, 12)}`;
 
   return {
@@ -1231,162 +1338,88 @@ function mergeDistinctEvidence(
 }
 
 function sanitizeRecordForDedupe(record: OpportunityRecord, nowIso: string): OpportunityRecord {
-  const raw = record as unknown as Record<string, unknown>;
-  const safeTitle = sanitizeString(raw.title, 160) || "未命名机会";
-  const safeDescription = sanitizeString(raw.description, 2000);
-  const safeCategory = normalizeCategory(raw.category);
-  const safeSourceName = sanitizeString(raw.sourceName, 100) || "未知来源";
-  const safeCurrencyParsed = sanitizeCurrencyCode(raw.currency, DEFAULT_CONFIG.defaultCurrency);
-  const safeCurrency = safeCurrencyParsed.currency;
-  const safeTrustLevel = normalizeTrustLevel(raw.sourceTrustLevel);
+  // SECURITY: Never trust externally imported status, scores, trust level, verification flags,
+  // fingerprint, reviewReasons, or riskFlags. Always rebuild a clean OpportunityInput from own
+  // properties only and recompute EVERYTHING through internal evaluation rules.
+  const input: OpportunityInput = {
+    id: getOwn<string>(record, "id"),
+    title: getOwn<string>(record, "title"),
+    description: getOwn<string>(record, "description"),
+    category: getOwn<string>(record, "category"),
+    sourceName: getOwn<string>(record, "sourceName"),
+    sourceUrl: getOwn<string>(record, "sourceUrl"),
+    currency: getOwn<string>(record, "currency"),
+    estimatedRevenue: getOwn<number>(record, "estimatedRevenue"),
+    estimatedCost: getOwn<number>(record, "estimatedCost"),
+    estimatedHours: getOwn<number>(record, "estimatedHours"),
+    upfrontPaymentRequired: Boolean(getOwn(record, "upfrontPaymentRequired")),
+    depositRequired: Boolean(getOwn(record, "depositRequired")),
+    paidQualificationRequired: Boolean(getOwn(record, "paidQualificationRequired")),
+    requiresSensitiveData: Boolean(getOwn(record, "requiresSensitiveData")),
+    requiresLegalCommitment: Boolean(getOwn(record, "requiresLegalCommitment")),
+    evidence: getOwn(record, "evidence") as unknown[] | undefined,
+    createdAt: normalizeIsoTimestamp(getOwn(record, "createdAt"), nowIso),
+    updatedAt: normalizeIsoTimestamp(
+      getOwn(record, "updatedAt"),
+      normalizeIsoTimestamp(getOwn(record, "createdAt"), nowIso)
+    ),
+  };
 
-  const createdAt = normalizeIsoTimestamp(raw.createdAt, nowIso);
-  const updatedAt = normalizeIsoTimestamp(raw.updatedAt, createdAt);
+  const evaluated = evaluateOpportunity(input);
+  const extraFlags: string[] = [];
+  const extraReasons: string[] = [];
 
-  const normalizedUrlResult = normalizeSourceUrl(raw.sourceUrl);
-  const { evidence: sanitizedEvidence, invalidCount: invalidEvidenceCount } = sanitizeEvidenceList(
-    raw.evidence,
-    createdAt
-  );
-
-  const revenueParsed = parseFiniteNonNegative(raw.estimatedRevenue);
-  const costParsed = parseFiniteNonNegative(raw.estimatedCost);
-  const hoursParsed = parseFiniteNonNegative(raw.estimatedHours);
-  const estimatedRevenue = revenueParsed.value;
-  const estimatedCost = costParsed.value;
-  const estimatedHours = hoursParsed.value;
-  const estimatedNetIncome = round2(estimatedRevenue - estimatedCost);
-  const estimatedHourlyRate =
-    estimatedHours > 0 ? round2(estimatedNetIncome / estimatedHours) : null;
-
-  const combinedText = [safeTitle, safeDescription, ...sanitizedEvidence.map((e) => e.summary)].join(
-    "\n"
-  );
-  const depositDetected = matchesNonNegated(combinedText, DEPOSIT_OR_UPFRONT_PATTERNS);
-  const paidQualificationDetected = matchesNonNegated(combinedText, PAID_QUALIFICATION_PATTERNS);
-  const scamDetected = matchesAny(combinedText, OBVIOUS_SCAM_PATTERNS);
-  const sensitiveDataDetected = matchesNonNegated(combinedText, SENSITIVE_DATA_PATTERNS);
-  const legalCommitmentDetected = matchesNonNegated(combinedText, LEGAL_COMMITMENT_PATTERNS);
-
-  const depositRequired = Boolean(raw.depositRequired) || depositDetected;
-  const upfrontPaymentRequired =
-    Boolean(raw.upfrontPaymentRequired) || depositDetected || estimatedCost > 0;
-  const paidQualificationRequired =
-    Boolean(raw.paidQualificationRequired) || paidQualificationDetected;
-  const requiresSensitiveData = Boolean(raw.requiresSensitiveData) || sensitiveDataDetected;
-  const requiresLegalCommitment = Boolean(raw.requiresLegalCommitment) || legalCommitmentDetected;
-
-  const reviewReasons = sanitizeStringList(raw.reviewReasons, 40, 300);
-  const riskFlags = sanitizeStringList(raw.riskFlags, 40, 80);
-
-  if (safeCurrencyParsed.invalid && !riskFlags.includes("INVALID_CURRENCY_CODE")) {
-    riskFlags.push("INVALID_CURRENCY_CODE");
+  if (hasDangerousOwnKeys(record)) {
+    extraFlags.push("PROTOTYPE_POLLUTION_KEY_IGNORED");
+    extraReasons.push("去重导入阶段检测到危险对象键（__proto__/constructor/prototype），已忽略。");
   }
-  if (invalidEvidenceCount > 0 && !riskFlags.includes("MALFORMED_EVIDENCE")) {
-    riskFlags.push("MALFORMED_EVIDENCE");
+
+  const rawTrustLevel = getOwn(record, "sourceTrustLevel");
+  if (hasClaimedElevatedTrustLevel(rawTrustLevel)) {
+    extraFlags.push("UNTRUSTED_SOURCE_LEVEL_IGNORED");
+    extraReasons.push("去重导入阶段已忽略外部声明的来源可信等级，保持 unknown。");
   }
+
+  const rawStatus = getOwn(record, "status");
+  if (typeof rawStatus === "string" && rawStatus !== "" && rawStatus !== "pending_verification" && rawStatus !== "rejected") {
+    extraFlags.push("UNTRUSTED_IMPORTED_STATUS_IGNORED");
+    extraReasons.push(`去重导入阶段已忽略外部声明的状态（${sanitizeString(rawStatus, 40)}），由内部规则重算。`);
+  }
+
   if (
-    (revenueParsed.invalid || costParsed.invalid || hoursParsed.invalid) &&
-    !riskFlags.includes("INVALID_NUMERIC_FIELD")
+    getOwn(record, "isVerified") === true ||
+    getOwn(record, "verified") === true ||
+    getOwn(record, "canAutoExecute") === true ||
+    getOwn(record, "sourceUrlTrustedForExecution") === true
   ) {
-    riskFlags.push("INVALID_NUMERIC_FIELD");
+    extraFlags.push("UNTRUSTED_VERIFY_CLAIM_IGNORED");
+    extraReasons.push("去重导入阶段已忽略外部伪造的已验证或可自动执行标记。");
   }
 
-  let suspiciousRedirect = false;
-  if (normalizedUrlResult.valid && hasSuspiciousRedirectParam(normalizedUrlResult.normalizedUrl)) {
-    suspiciousRedirect = true;
-    if (!riskFlags.includes("SUSPICIOUS_REDIRECT_PARAM")) {
-      riskFlags.push("SUSPICIOUS_REDIRECT_PARAM");
-    }
+  const rawVerificationScore = getOwn(record, "verificationScore");
+  const rawQualityScore = getOwn(record, "qualityScore");
+  const rawRiskScore = getOwn(record, "riskScore");
+  const hasTamperedScores =
+    (rawVerificationScore !== undefined && Number(rawVerificationScore) !== evaluated.verificationScore) ||
+    (rawQualityScore !== undefined && Number(rawQualityScore) !== evaluated.qualityScore) ||
+    (rawRiskScore !== undefined && Number(rawRiskScore) !== evaluated.riskScore);
+  if (hasTamperedScores) {
+    extraFlags.push("UNTRUSTED_IMPORTED_SCORE_IGNORED");
+    extraReasons.push("去重导入阶段检测到外部评分与内部重算不一致，已全部以内部规则结果为准。");
   }
 
-  const hardReject =
-    depositRequired ||
-    Boolean(raw.upfrontPaymentRequired) ||
-    paidQualificationRequired ||
-    scamDetected ||
-    estimatedCost > 0 ||
-    estimatedNetIncome <= 0;
-
-  let riskScore = Math.round(clampNumber(raw.riskScore, 0, 100, 0));
-  if (hardReject) {
-    riskScore = Math.max(riskScore, scamDetected ? 98 : depositRequired ? 95 : 85);
+  if (extraFlags.length === 0) {
+    return evaluated;
   }
-  const verificationScore = Math.round(clampNumber(raw.verificationScore, 0, 100, 0));
-  const rawStatus =
-    typeof raw.status === "string" && VALID_STATUSES.has(raw.status as OpportunityStatus)
-      ? (raw.status as OpportunityStatus)
-      : "pending_verification";
-
-  const status: OpportunityStatus = hardReject
-    ? "rejected"
-    : !normalizedUrlResult.valid || suspiciousRedirect
-      ? rawStatus === "archived"
-        ? "archived"
-        : "pending_verification"
-      : rawStatus;
-
-  const qualityScore =
-    status === "rejected" || status === "archived"
-      ? 0
-      : Math.round(clampNumber(raw.qualityScore, 0, 100, 0));
-
-  const riskLevel = computeRiskLevel(riskScore);
-  const key = buildDedupeFingerprint({
-    sourceUrlValid: normalizedUrlResult.valid,
-    sourceUrl: normalizedUrlResult.normalizedUrl,
-    sourceName: safeSourceName,
-    category: safeCategory,
-    title: safeTitle,
-    estimatedRevenue,
-    estimatedCost,
-  });
-
-  const id =
-    sanitizeString(raw.id, 64) ||
-    `opp_${crypto.createHash("sha256").update(`${key}|${createdAt}`).digest("hex").slice(0, 12)}`;
 
   return {
-    id,
-    title: safeTitle,
-    description: safeDescription,
-    category: safeCategory,
-    sourceName: safeSourceName,
-    sourceUrl: normalizedUrlResult.valid ? normalizedUrlResult.normalizedUrl : "",
-    sourceUrlValid: normalizedUrlResult.valid,
-    sourceUrlTrustedForExecution: false,
-    currency: safeCurrency,
-    estimatedRevenue,
-    estimatedCost,
-    estimatedNetIncome,
-    estimatedHours,
-    estimatedHourlyRate,
-    upfrontPaymentRequired,
-    depositRequired,
-    paidQualificationRequired,
-    requiresSensitiveData,
-    requiresLegalCommitment,
-    sourceTrustLevel: safeTrustLevel,
-    riskLevel,
-    riskScore,
-    verificationScore,
-    qualityScore,
-    evidence: sanitizedEvidence,
-    reviewReasons,
-    riskFlags,
-    requiresManualReview:
-      Boolean(raw.requiresManualReview) ||
-      requiresSensitiveData ||
-      requiresLegalCommitment ||
-      suspiciousRedirect ||
-      riskLevel === "high" ||
-      riskLevel === "critical",
+    ...evaluated,
+    riskFlags: sanitizeStringList([...evaluated.riskFlags, ...extraFlags], 60, 80),
+    reviewReasons: sanitizeStringList([...evaluated.reviewReasons, ...extraReasons], 60, 300),
+    requiresManualReview: evaluated.requiresManualReview || extraFlags.includes("PROTOTYPE_POLLUTION_KEY_IGNORED"),
     isVerified: false,
     canAutoExecute: false,
-    status,
-    dedupeFingerprint: key,
-    createdAt,
-    updatedAt,
+    sourceUrlTrustedForExecution: false,
   };
 }
 

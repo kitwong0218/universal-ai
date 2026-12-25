@@ -24,22 +24,17 @@ function makeValidOpportunity(overrides: Partial<OpportunityInput> = {}): Opport
     category: "ai_automation",
     sourceName: "Upwork 官方任务板",
     sourceUrl: "https://www.upwork.com/freelance-jobs/apply/faq-bot-12345/?utm_source=email",
-    sourceTrustLevel: "high",
     currency: "RM",
     estimatedRevenue: 600,
     estimatedCost: 0,
     estimatedHours: 6,
     evidence: [
       {
-        type: "official_listing",
         summary: "官方页面公开列出项目预算、交付标准与里程碑付款说明。",
         sourceUrl: "https://www.upwork.com/freelance-jobs/apply/faq-bot-12345/",
-        credibilityScore: 85,
       },
       {
-        type: "payment_terms",
         summary: "平台托管付款，按验收里程碑结算，零押金。",
-        credibilityScore: 80,
       },
     ],
     ...overrides,
@@ -47,24 +42,26 @@ function makeValidOpportunity(overrides: Partial<OpportunityInput> = {}): Opport
 }
 
 function main(): void {
-  console.log("\n=== Phase 1 / Module 1: Opportunity Engine Unit Tests ===");
+  console.log("\n=== Phase 1 / Module 1: Opportunity Engine Security & Unit Tests ===");
 
-  test("1. 正常零成本赚钱机会通过初筛并进入 eligible_for_review（但绝不标记已验证或可自动执行）", () => {
+  test("1. 正常零成本赚钱机会安全导入为 pending_verification（sourceTrustLevel 强制 unknown，绝不自动标记已验证或可自动执行）", () => {
     const rec = evaluateOpportunity(makeValidOpportunity(), { minHourlyRate: 40 });
-    assert.equal(rec.status, "eligible_for_review");
+    assert.equal(rec.status, "pending_verification");
+    assert.equal(rec.sourceTrustLevel, "unknown");
     assert.equal(rec.estimatedNetIncome, 600);
     assert.equal(rec.estimatedHourlyRate, 100);
     assert.equal(rec.isVerified, false);
     assert.equal(rec.canAutoExecute, false);
     assert.equal(rec.sourceUrlTrustedForExecution, false);
-    assert.ok(rec.verificationScore >= 40);
     assert.equal(rec.sourceUrl, "https://www.upwork.com/freelance-jobs/apply/faq-bot-12345");
-    assert.ok(rec.reviewReasons.some((r) => r.includes("eligible_for_review")));
+    assert.ok(rec.evidence.every((e) => e.type === "other" && e.verified === false));
+    assert.ok(rec.evidence.every((e) => e.credibilityScore <= 25));
+    assert.ok(rec.reviewReasons.some((r) => r.includes("pending_verification")));
   });
 
   test("2. 零启动资金机会（estimatedCost=0）不会被误拒，任何超过 RM 0 的机会都会被直接拒绝", () => {
     const zeroCost = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 0 }));
-    assert.equal(zeroCost.status, "eligible_for_review");
+    assert.equal(zeroCost.status, "pending_verification");
     assert.equal(zeroCost.upfrontPaymentRequired, false);
 
     const paidStart = evaluateOpportunity(makeValidOpportunity({ estimatedCost: 50 }));
@@ -179,13 +176,14 @@ function main(): void {
 
     const lowScore = evaluateOpportunity(
       makeValidOpportunity({
-        sourceTrustLevel: "unknown",
+        sourceTrustLevel: "high",
         sourceName: "",
         description: "简短说明",
-        evidence: [{ type: "other", summary: "群聊截图", credibilityScore: 10 }],
+        evidence: [{ type: "official_listing", summary: "群聊截图", credibilityScore: 100 }],
       })
     );
     assert.equal(lowScore.status, "pending_verification");
+    assert.equal(lowScore.sourceTrustLevel, "unknown");
     assert.ok(lowScore.verificationScore < 40);
     assert.ok(lowScore.riskFlags.includes("LOW_VERIFICATION_SCORE"));
   });
@@ -217,14 +215,14 @@ function main(): void {
       makeValidOpportunity({
         id: "dup_a",
         sourceUrl: "https://www.upwork.com/jobs/123/?utm_source=twitter&jobId=99",
-        evidence: [{ type: "official_listing", summary: "官方页面", credibilityScore: 80 }],
+        evidence: [{ summary: "官方页面" }],
       })
     );
     const dupB = evaluateOpportunity(
       makeValidOpportunity({
         id: "dup_b",
         sourceUrl: "https://www.upwork.com/jobs/123/?jobId=99&ref=share",
-        evidence: [{ type: "community_review", summary: "社区好评记录", credibilityScore: 70 }],
+        evidence: [{ summary: "社区好评记录" }],
       })
     );
     const distinctSameSite = evaluateOpportunity(
@@ -247,6 +245,7 @@ function main(): void {
     const mergedDup = deduped.find((r) => r.id === "dup_a" || r.id === "dup_b");
     assert.ok(mergedDup);
     assert.equal(mergedDup.evidence.length, 2);
+    assert.ok(mergedDup.evidence.every((e) => e.type === "other" && e.verified === false));
 
     // Ensure a rejected duplicate cannot be overridden by a clean copy
     const rejectedDup = evaluateOpportunity(
@@ -261,7 +260,7 @@ function main(): void {
     assert.equal(strictMerged[0].status, "rejected");
   });
 
-  test("12. 机会排序按状态、质量、风险、时薪排序，并排除 rejected 和 archived", () => {
+  test("12. 机会排序按质量、验证分、风险、时薪排序，并排除 rejected 和 archived", () => {
     const high = evaluateOpportunity(
       makeValidOpportunity({ id: "high", estimatedRevenue: 1200, estimatedHours: 6 })
     );
@@ -274,11 +273,13 @@ function main(): void {
         estimatedHours: 8,
       })
     );
-    const pending = evaluateOpportunity(
+    const noEvidence = evaluateOpportunity(
       makeValidOpportunity({
-        id: "pending",
+        id: "no_ev",
         sourceUrl: "https://example.org/pending",
         title: "待补证据的调研任务",
+        estimatedRevenue: 120,
+        estimatedHours: 8,
         evidence: [],
       })
     );
@@ -289,18 +290,18 @@ function main(): void {
       makeValidOpportunity({ id: "archived", status: "archived" })
     );
 
-    const ranked = rankOpportunities([archived, pending, rejected, low, high]);
+    const ranked = rankOpportunities([archived, noEvidence, rejected, low, high]);
     assert.deepEqual(
       ranked.map((r) => r.id),
-      ["high", "low", "pending"]
+      ["high", "low", "no_ev"]
     );
   });
 
-  test("13. 汇总统计准确区分各状态数量与预估净收入（不描述为实际收入）", () => {
-    const eligible = evaluateOpportunity(
+  test("13. 汇总统计准确区分各状态数量与预估净收入（不描述为实际收入，外部导入均为 pending）", () => {
+    const activeA = evaluateOpportunity(
       makeValidOpportunity({ id: "s1", estimatedRevenue: 500, estimatedCost: 0 })
     );
-    const pending = evaluateOpportunity(
+    const activeB = evaluateOpportunity(
       makeValidOpportunity({
         id: "s2",
         sourceUrl: "https://example.org/p2",
@@ -317,14 +318,14 @@ function main(): void {
       makeValidOpportunity({ id: "s4", estimatedRevenue: 300, status: "archived" })
     );
 
-    const summary = getOpportunitySummary([eligible, pending, rejected, archived]);
+    const summary = getOpportunitySummary([activeA, activeB, rejected, archived]);
     assert.equal(summary.total, 4);
-    assert.equal(summary.eligibleForReview, 1);
-    assert.equal(summary.pendingVerification, 1);
+    assert.equal(summary.eligibleForReview, 0);
+    assert.equal(summary.pendingVerification, 2);
     assert.equal(summary.rejected, 1);
     assert.equal(summary.archived, 1);
-    assert.equal(summary.estimatedEligibleNetIncome, 500);
-    assert.equal(summary.estimatedPendingNetIncome, 150);
+    assert.equal(summary.estimatedEligibleNetIncome, 0);
+    assert.equal(summary.estimatedPendingNetIncome, 650);
     assert.equal(summary.estimatedTotalActiveNetIncome, 650);
     assert.match(summary.incomeDisclaimer, /预估/);
     assert.match(summary.incomeDisclaimer, /不.*实际/);
@@ -352,6 +353,7 @@ function main(): void {
     assert.equal(weird.evidence.length, 1);
     // Forged verified: true on raw evidence must be stripped
     assert.equal(weird.evidence[0].verified, false);
+    assert.equal(weird.evidence[0].type, "other");
     assert.equal(weird.isVerified, false);
 
     // Scam phrase detection
@@ -402,7 +404,8 @@ function main(): void {
       config
     );
     assert.equal(normalPass.estimatedHourlyRate, 50);
-    assert.equal(normalPass.status, "eligible_for_review");
+    assert.equal(normalPass.status, "pending_verification");
+    assert.equal(normalPass.sourceTrustLevel, "unknown");
   });
 
   test("17. 修复3：hardReject 优先于 archived，伪造 archived 不能掩盖押金/预付款/诈骗/负净收入", () => {
@@ -432,22 +435,22 @@ function main(): void {
     assert.equal(archivedLoss.status, "rejected");
     assert.ok(archivedLoss.riskFlags.includes("ARCHIVED_REJECTED_OVERRIDE"));
 
-    // Clean archived record stays archived and is excluded from ranking
+    // Clean archived record stays archived in evaluateOpportunity and is excluded from ranking
     const cleanArchived = evaluateOpportunity(makeValidOpportunity({ id: "arch_ok", status: "archived" }));
     assert.equal(cleanArchived.status, "archived");
     assert.equal(rankOpportunities([cleanArchived]).length, 0);
 
-    // Dedupe between clean archived copy and rejected copy must keep rejected
+    // Dedupe ignores external status and preserves rejected over everything
     const deduped = deduplicateOpportunities([cleanArchived, archivedDeposit]);
     assert.equal(deduped.length, 1);
     assert.equal(deduped[0].status, "rejected");
   });
 
   test("18. 修复4：getOpportunitySummary 严格按币种分开统计，禁止 RM 与 USD 直接相加", () => {
-    const rmEligible = evaluateOpportunity(
+    const rmActive = evaluateOpportunity(
       makeValidOpportunity({ id: "rm_1", currency: "RM", estimatedRevenue: 500 })
     );
-    const usdEligible = evaluateOpportunity(
+    const usdActiveA = evaluateOpportunity(
       makeValidOpportunity({
         id: "usd_1",
         currency: "USD",
@@ -456,7 +459,7 @@ function main(): void {
         estimatedRevenue: 200,
       })
     );
-    const usdPending = evaluateOpportunity(
+    const usdActiveB = evaluateOpportunity(
       makeValidOpportunity({
         id: "usd_2",
         currency: "USD",
@@ -467,17 +470,16 @@ function main(): void {
       })
     );
 
-    const mixedSummary = getOpportunitySummary([rmEligible, usdEligible, usdPending]);
+    const mixedSummary = getOpportunitySummary([rmActive, usdActiveA, usdActiveB]);
     assert.equal(mixedSummary.total, 3);
     assert.equal(mixedSummary.hasMixedCurrencies, true);
     assert.equal(mixedSummary.currency, "MIXED");
     assert.equal(mixedSummary.estimatedEligibleNetIncome, null);
     assert.equal(mixedSummary.estimatedPendingNetIncome, null);
     assert.equal(mixedSummary.estimatedTotalActiveNetIncome, null);
-    assert.equal(mixedSummary.totalsByCurrency.RM.estimatedEligibleNetIncome, 500);
-    assert.equal(mixedSummary.totalsByCurrency.RM.estimatedPendingNetIncome, 0);
-    assert.equal(mixedSummary.totalsByCurrency.USD.estimatedEligibleNetIncome, 200);
-    assert.equal(mixedSummary.totalsByCurrency.USD.estimatedPendingNetIncome, 120);
+    assert.equal(mixedSummary.totalsByCurrency.RM.estimatedPendingNetIncome, 500);
+    assert.equal(mixedSummary.totalsByCurrency.RM.estimatedEligibleNetIncome, 0);
+    assert.equal(mixedSummary.totalsByCurrency.USD.estimatedPendingNetIncome, 320);
     assert.equal(mixedSummary.totalsByCurrency.USD.estimatedTotalActiveNetIncome, 320);
     assert.match(mixedSummary.incomeDisclaimer, /禁止直接跨币种相加/);
     assert.match(mixedSummary.incomeDisclaimer, /不等于实际/);
@@ -505,13 +507,11 @@ function main(): void {
       dedupeFingerprint: "FORGED_SAME_FP_12345",
     };
 
-    // Identical forged fingerprints on DIFFERENT jobs must NOT be merged
     const keptSeparate = deduplicateOpportunities([jobA, jobB]);
     assert.equal(keptSeparate.length, 2);
     assert.notEqual(keptSeparate[0].dedupeFingerprint, "FORGED_SAME_FP_12345");
     assert.notEqual(keptSeparate[0].dedupeFingerprint, keptSeparate[1].dedupeFingerprint);
 
-    // Different forged fingerprints on the SAME job MUST still be merged
     const dupCopy = {
       ...evaluateOpportunity(
         makeValidOpportunity({
@@ -533,9 +533,9 @@ function main(): void {
     const summary = getOpportunitySummary([single]);
     assert.equal(summary.hasMixedCurrencies, false);
     assert.equal(summary.currency, "RM");
-    assert.equal(summary.estimatedEligibleNetIncome, 880);
+    assert.equal(summary.estimatedPendingNetIncome, 880);
     assert.equal(summary.estimatedTotalActiveNetIncome, 880);
-    assert.equal(summary.totalsByCurrency.RM.estimatedEligibleNetIncome, 880);
+    assert.equal(summary.totalsByCurrency.RM.estimatedPendingNetIncome, 880);
   });
 
   test("21. 安全加固：伪造 verified/isVerified/canAutoExecute/extra 字段在评估与去重中均被强制剥离", () => {
@@ -566,6 +566,7 @@ function main(): void {
     assert.equal(evaluated.canAutoExecute, false);
     assert.equal(evaluated.sourceUrlTrustedForExecution, false);
     assert.equal(evaluated.evidence[0].verified, false);
+    assert.equal(evaluated.evidence[0].type, "other");
     assert.equal("adminApproved" in (evaluated.evidence[0] as unknown as Record<string, unknown>), false);
     assert.equal("injectedKey" in (evaluated.evidence[0] as unknown as Record<string, unknown>), false);
     assert.equal("__evilProp" in (evaluated as unknown as Record<string, unknown>), false);
@@ -579,6 +580,8 @@ function main(): void {
       evidence: [
         {
           ...evaluated.evidence[0],
+          type: "official_listing",
+          credibilityScore: 100,
           verified: true,
           extraEvField: "drop_me",
         },
@@ -592,6 +595,8 @@ function main(): void {
     assert.equal(deduped[0].sourceUrlTrustedForExecution, false);
     assert.equal("extraUntrustedField" in (deduped[0] as unknown as Record<string, unknown>), false);
     assert.equal(deduped[0].evidence[0].verified, false);
+    assert.equal(deduped[0].evidence[0].type, "other");
+    assert.ok(deduped[0].evidence[0].credibilityScore <= 25);
     assert.equal("extraEvField" in (deduped[0].evidence[0] as unknown as Record<string, unknown>), false);
   });
 
@@ -638,9 +643,9 @@ function main(): void {
       })
     );
     const summary = getOpportunitySummary([p1, p2]);
-    assert.equal(summary.estimatedEligibleNetIncome, 0.3);
+    assert.equal(summary.estimatedPendingNetIncome, 0.3);
     assert.equal(summary.estimatedTotalActiveNetIncome, 0.3);
-    assert.equal(summary.totalsByCurrency.RM.estimatedEligibleNetIncome, 0.3);
+    assert.equal(summary.totalsByCurrency.RM.estimatedPendingNetIncome, 0.3);
   });
 
   test("23. 货币代码校验：拦截非法字符与原型污染键，不污染 totalsByCurrency", () => {
@@ -693,7 +698,7 @@ function main(): void {
     assert.ok(Date.parse(merged.updatedAt) >= Date.parse("2026-01-05T00:00:00.000Z"));
   });
 
-  test("25. 字段清洗：reviewReasons 与 riskFlags 过滤非字符串、控制字符与超长内容", () => {
+  test("25. 字段清洗：去重阶段完全丢弃外部伪造 reviewReasons 与 riskFlags 并由内部重算", () => {
     const polluted = {
       ...evaluateOpportunity(makeValidOpportunity({ id: "polluted_lists" })),
       reviewReasons: [
@@ -701,19 +706,18 @@ function main(): void {
         null,
         { bad: true },
         "第一行\r\n注入\0内容",
-        "第一行 注入 内容",
         "A".repeat(600),
       ],
-      riskFlags: [456, undefined, "CUSTOM\nFLAG\0", "CUSTOM FLAG", "B".repeat(200)],
+      riskFlags: [456, undefined, "CUSTOM\nFLAG\0", "B".repeat(200)],
     } as unknown as ReturnType<typeof evaluateOpportunity>;
 
     const [clean] = deduplicateOpportunities([polluted]);
     assert.ok(clean.reviewReasons.every((item) => typeof item === "string" && !/[\r\n\0]/.test(item)));
     assert.ok(clean.reviewReasons.every((item) => item.length <= 300));
-    assert.equal(clean.reviewReasons.filter((item) => item === "第一行 注入 内容").length, 1);
+    assert.equal(clean.reviewReasons.some((item) => item.includes("注入")), false);
     assert.ok(clean.riskFlags.every((item) => typeof item === "string" && !/[\r\n\0]/.test(item)));
     assert.ok(clean.riskFlags.every((item) => item.length <= 80));
-    assert.equal(clean.riskFlags.filter((item) => item === "CUSTOM FLAG").length, 1);
+    assert.equal(clean.riskFlags.some((item) => item.includes("CUSTOM")), false);
   });
 
   test("26. 排序鲁棒性：NaN/Infinity/越界评分不会破坏 rankOpportunities 稳定性", () => {
@@ -754,8 +758,8 @@ function main(): void {
         id: "merge_clean",
         sourceUrl: "https://www.upwork.com/jobs/safe-merge",
         evidence: [
-          { type: "official_listing", summary: "重复证据摘要", credibilityScore: 80 },
-          { type: "official_listing", summary: "重复证据摘要", credibilityScore: 95 },
+          { summary: "重复证据摘要" },
+          { summary: "重复证据摘要" },
         ],
       })
     );
@@ -775,7 +779,7 @@ function main(): void {
     assert.equal(merged.status, "rejected");
     assert.equal(merged.qualityScore, 0);
     assert.equal(merged.evidence.length, 2);
-    assert.ok(merged.evidence.every((e) => e.verified === false));
+    assert.ok(merged.evidence.every((e) => e.verified === false && e.type === "other"));
     assert.ok(
       merged.evidence.every((e) => !("hacked" in (e as unknown as Record<string, unknown>)))
     );
@@ -829,8 +833,226 @@ function main(): void {
     assert.ok(redirectJs.riskFlags.includes("SUSPICIOUS_REDIRECT_PARAM"));
   });
 
+  test("29. 漏洞修复验证：伪造 verificationScore（如 100）在评估与去重中均被忽略并重算", () => {
+    const baseline = evaluateOpportunity(makeValidOpportunity({ id: "vs_base" }));
+    const forged = {
+      ...baseline,
+      verificationScore: 100,
+    };
+    const [deduped] = deduplicateOpportunities([forged]);
+    assert.equal(deduped.verificationScore, baseline.verificationScore);
+    assert.notEqual(deduped.verificationScore, 100);
+    assert.ok(deduped.riskFlags.includes("UNTRUSTED_IMPORTED_SCORE_IGNORED"));
+
+    const forgedEval = evaluateOpportunity({
+      ...makeValidOpportunity({ id: "vs_eval", evidence: [] }),
+      verificationScore: 100,
+    } as OpportunityInput);
+    assert.ok(forgedEval.verificationScore < 40);
+    assert.ok(forgedEval.riskFlags.includes("UNTRUSTED_IMPORTED_SCORE_IGNORED"));
+  });
+
+  test("30. 漏洞修复验证：伪造 qualityScore（如 100）在去重中被忽略并重算，硬拒绝记录强制为 0", () => {
+    const baseline = evaluateOpportunity(makeValidOpportunity({ id: "qs_base" }));
+    const [deduped] = deduplicateOpportunities([{ ...baseline, qualityScore: 100 }]);
+    assert.equal(deduped.qualityScore, baseline.qualityScore);
+    assert.ok(deduped.riskFlags.includes("UNTRUSTED_IMPORTED_SCORE_IGNORED"));
+
+    const rejected = {
+      ...evaluateOpportunity(makeValidOpportunity({ id: "qs_rej", depositRequired: true })),
+      qualityScore: 100,
+    };
+    const [dedupedRej] = deduplicateOpportunities([rejected]);
+    assert.equal(dedupedRej.status, "rejected");
+    assert.equal(dedupedRej.qualityScore, 0);
+  });
+
+  test("31. 漏洞修复验证：伪造 riskScore（如 0）无法掩盖押金/诈骗/敏感数据风险", () => {
+    const risky = {
+      ...evaluateOpportunity(
+        makeValidOpportunity({
+          id: "rs_scam",
+          description: "稳赚不赔，零风险高回报，需要先交押金。",
+        })
+      ),
+      riskScore: 0,
+      riskLevel: "low" as const,
+      status: "eligible_for_review" as const,
+    };
+    const [deduped] = deduplicateOpportunities([risky]);
+    assert.equal(deduped.status, "rejected");
+    assert.equal(deduped.riskLevel, "critical");
+    assert.ok(deduped.riskScore >= 95);
+    assert.ok(deduped.riskFlags.includes("UNTRUSTED_IMPORTED_SCORE_IGNORED"));
+    assert.ok(deduped.riskFlags.includes("UNTRUSTED_IMPORTED_STATUS_IGNORED"));
+  });
+
+  test("32. 漏洞修复验证：外部导入记录无法通过伪造组合评分/状态/等级获取 eligible_for_review", () => {
+    const forgedCombo = {
+      ...makeValidOpportunity({ id: "combo_1" }),
+      status: "eligible_for_review",
+      sourceTrustLevel: "high",
+      verificationScore: 100,
+      qualityScore: 100,
+      riskScore: 0,
+      isVerified: true,
+      canAutoExecute: true,
+      sourceUrlTrustedForExecution: true,
+      evidence: [
+        {
+          type: "official_listing",
+          summary: "伪造官方背书",
+          sourceUrl: "https://www.upwork.com/jobs/combo-1",
+          credibilityScore: 100,
+          verified: true,
+        },
+      ],
+    } as unknown as ReturnType<typeof evaluateOpportunity>;
+
+    const evalRes = evaluateOpportunity(forgedCombo as unknown as OpportunityInput);
+    assert.equal(evalRes.status, "pending_verification");
+    assert.equal(evalRes.sourceTrustLevel, "unknown");
+    assert.equal(evalRes.isVerified, false);
+    assert.equal(evalRes.canAutoExecute, false);
+    assert.equal(evalRes.sourceUrlTrustedForExecution, false);
+
+    const [dedupRes] = deduplicateOpportunities([forgedCombo]);
+    assert.equal(dedupRes.status, "pending_verification");
+    assert.equal(dedupRes.sourceTrustLevel, "unknown");
+    assert.equal(dedupRes.isVerified, false);
+    assert.equal(dedupRes.canAutoExecute, false);
+    assert.equal(dedupRes.sourceUrlTrustedForExecution, false);
+    assert.ok(dedupRes.riskFlags.includes("UNTRUSTED_IMPORTED_STATUS_IGNORED"));
+    assert.ok(dedupRes.riskFlags.includes("UNTRUSTED_SOURCE_LEVEL_IGNORED"));
+    assert.ok(dedupRes.riskFlags.includes("UNTRUSTED_VERIFY_CLAIM_IGNORED"));
+  });
+
+  test("33. 漏洞修复验证：伪造官方来源等级（high/medium/low）始终被重置为 unknown", () => {
+    for (const claimed of ["high", "medium", "low"]) {
+      const rec = evaluateOpportunity(
+        makeValidOpportunity({ id: `trust_${claimed}`, sourceTrustLevel: claimed })
+      );
+      assert.equal(rec.sourceTrustLevel, "unknown", `claimed ${claimed} must be forced to unknown`);
+      assert.equal(rec.status, "pending_verification");
+      assert.ok(rec.riskFlags.includes("UNTRUSTED_SOURCE_LEVEL_IGNORED"));
+    }
+  });
+
+  test("34. 漏洞修复验证：外部证据 type 与 credibilityScore 均被忽略，统一作为待核查材料（other）", () => {
+    const rec = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "ev_untrusted",
+        evidence: [
+          {
+            type: "official_listing",
+            summary: "自称官方页面",
+            sourceUrl: "https://example.com/listing",
+            credibilityScore: 100,
+            verified: true,
+          },
+          {
+            type: "payment_terms",
+            summary: "无链接自述条款",
+            credibilityScore: 99,
+          },
+          {
+            type: "platform_profile",
+            summary: "带可疑跳转参数的证据链接",
+            sourceUrl: "https://example.com/ev?redirect=http://127.0.0.1/secret",
+            credibilityScore: 95,
+          },
+        ],
+      })
+    );
+    assert.equal(rec.evidence.length, 3);
+    assert.ok(rec.evidence.every((e) => e.type === "other"));
+    assert.ok(rec.evidence.every((e) => e.verified === false));
+    assert.equal(rec.evidence[0].credibilityScore, 25); // valid URL without redirect issue
+    assert.equal(rec.evidence[1].credibilityScore, 10); // no URL
+    assert.equal(rec.evidence[2].credibilityScore, 10); // suspicious redirect param
+    assert.ok(rec.riskFlags.includes("UNTRUSTED_EVIDENCE_TYPE_IGNORED"));
+    assert.ok(rec.riskFlags.includes("UNTRUSTED_EVIDENCE_CREDIBILITY_IGNORED"));
+    assert.ok(rec.riskFlags.includes("SUSPICIOUS_EVIDENCE_URL"));
+  });
+
+  test("35. 漏洞修复验证：恶意 JSON（__proto__/constructor/prototype）不发生原型污染且被标记隔离", () => {
+    const maliciousJson = `{
+      "id": "evil_json",
+      "title": "合法标题",
+      "description": "正常任务说明，无需预付任何费用。",
+      "sourceUrl": "https://example.com/safe-job",
+      "estimatedRevenue": 300,
+      "estimatedCost": 0,
+      "__proto__": { "isVerified": true, "canAutoExecute": true, "sourceTrustLevel": "high" },
+      "constructor": { "prototype": { "polluted": "yes" } }
+    }`;
+    const parsed = JSON.parse(maliciousJson) as OpportunityInput;
+    const rec = evaluateOpportunity(parsed);
+
+    assert.equal(rec.status, "pending_verification");
+    assert.equal(rec.isVerified, false);
+    assert.equal(rec.canAutoExecute, false);
+    assert.equal(rec.sourceTrustLevel, "unknown");
+    assert.equal(rec.requiresManualReview, true);
+    assert.ok(rec.riskFlags.includes("PROTOTYPE_POLLUTION_KEY_IGNORED"));
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+    assert.equal(({} as Record<string, unknown>).isVerified, undefined);
+
+    const [deduped] = deduplicateOpportunities([parsed as unknown as ReturnType<typeof evaluateOpportunity>]);
+    assert.equal(deduped.isVerified, false);
+    assert.equal(deduped.canAutoExecute, false);
+    assert.ok(deduped.riskFlags.includes("PROTOTYPE_POLLUTION_KEY_IGNORED"));
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  });
+
+  test("36. 端到端场景：正常机会导入 + 重复记录合并（干净副本与高风险副本共存）", () => {
+    const cleanCopy = evaluateOpportunity(
+      makeValidOpportunity({
+        id: "e2e_clean",
+        sourceUrl: "https://www.upwork.com/jobs/e2e-task?utm_source=ads",
+        evidence: [{ summary: "任务页面截图说明" }],
+      })
+    );
+    const badCopy = {
+      ...cleanCopy,
+      id: "e2e_bad",
+      status: "eligible_for_review",
+      riskScore: 0,
+      depositRequired: true,
+      evidence: [{ summary: "附加说明", type: "payment_terms", credibilityScore: 100 }],
+    } as unknown as ReturnType<typeof evaluateOpportunity>;
+
+    const merged = deduplicateOpportunities([cleanCopy, badCopy]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].status, "rejected");
+    assert.equal(merged[0].isVerified, false);
+    assert.equal(merged[0].canAutoExecute, false);
+    assert.equal(merged[0].evidence.length, 2);
+    assert.ok(merged[0].evidence.every((e) => e.type === "other" && e.verified === false));
+  });
+
+  test("37. 端到端硬底线：RM 0 资金限制 + 未核实机会禁止自动执行 + 非数组证据被识别", () => {
+    const rec = evaluateOpportunity(
+      makeValidOpportunity({ id: "non_array_ev", estimatedCost: 1 }),
+      { maxUpfrontCost: 5000 }
+    );
+    assert.equal(rec.status, "rejected");
+    assert.equal(rec.canAutoExecute, false);
+    assert.equal(rec.isVerified, false);
+    assert.ok(rec.riskFlags.includes("UPFRONT_COST_OVERRIDE_IGNORED"));
+    assert.ok(rec.riskFlags.includes("EXCEEDS_MAX_UPFRONT_COST"));
+
+    const nonArrayInDedupe = {
+      ...evaluateOpportunity(makeValidOpportunity({ id: "dedupe_bad_ev" })),
+      evidence: "not-an-array",
+    } as unknown as ReturnType<typeof evaluateOpportunity>;
+    const [res] = deduplicateOpportunities([nonArrayInDedupe]);
+    assert.equal(res.evidence.length, 0);
+    assert.ok(res.riskFlags.includes("MALFORMED_EVIDENCE"));
+    assert.equal(res.canAutoExecute, false);
+  });
+
   console.log(`\nALL ${passed} OPPORTUNITY ENGINE TESTS PASSED!\n`);
 }
 
 main();
-
