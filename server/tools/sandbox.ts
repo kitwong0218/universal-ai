@@ -90,17 +90,53 @@ export function detectNodePermissionFlag(): string | null {
   return null;
 }
 
-export function buildSandboxNodeArgs(scriptPath: string): string[] {
-  const permFlag = detectNodePermissionFlag();
+export interface SandboxNodeArgsOptions {
+  permissionFlag?: string | null;
+  isProduction?: boolean;
+  allowUnprivilegedDev?: boolean;
+}
+
+export function isSandboxPermissionAvailable(): boolean {
+  return detectNodePermissionFlag() !== null;
+}
+
+export function buildSandboxNodeArgs(
+  scriptPath: string,
+  options?: SandboxNodeArgsOptions
+): string[] {
+  const permFlag =
+    options && "permissionFlag" in options
+      ? options.permissionFlag ?? null
+      : detectNodePermissionFlag();
+  const isProduction = options?.isProduction ?? process.env.NODE_ENV === "production";
+  const allowUnprivilegedDev =
+    options?.allowUnprivilegedDev ?? process.env.ALLOW_UNPRIVILEGED_SANDBOX_DEV === "1";
+
+  const hardeningFlags = [
+    "--disallow-code-generation-from-strings",
+    "--max-old-space-size=128",
+  ];
+
   if (permFlag) {
     return [
       permFlag,
       `--allow-fs-read=${scriptPath}`,
-      "--max-old-space-size=128",
+      ...hardeningFlags,
       scriptPath,
     ];
   }
-  return ["--max-old-space-size=128", scriptPath];
+
+  // Fail-closed: never silently degrade to an unprivileged sandbox child process.
+  if (isProduction || !allowUnprivilegedDev) {
+    throw new Error(
+      "SANDBOX_ISOLATION_UNAVAILABLE: 当前 Node.js 运行时不支持 --permission / --experimental-permission 权限隔离模式，已按安全策略拒绝执行（fail-closed）。"
+    );
+  }
+
+  console.warn(
+    "[sandbox-warning] ALLOW_UNPRIVILEGED_SANDBOX_DEV=1 已启用：当前非生产环境未检测到 Node 权限模式，仅保留代码生成禁令与 VM 隔离。"
+  );
+  return [...hardeningFlags, scriptPath];
 }
 
 function removeTempDirSyncSafe(tempDir: string): void {
@@ -412,8 +448,10 @@ export async function executeInSandbox(
   const runnerContent = `
 "use strict";
 const __vm = require("node:vm");
+const { isPromise: __isPromise } = require("node:util").types;
 const __stdoutWrite = process.stdout.write.bind(process.stdout);
 const __stderrWrite = process.stderr.write.bind(process.stderr);
+const __hostPromiseThen = Promise.prototype.then;
 const __defer = setImmediate;
 
 try {
@@ -439,90 +477,208 @@ globalThis.clearImmediate = undefined;
 globalThis.queueMicrotask = undefined;
 globalThis.global = undefined;
 
-const __logs = [];
-const __pushLog = (prefix, args) => {
-  if (__logs.length >= 80) return;
-  const formatted = args.map(a => {
-    if (a === undefined) return "undefined";
-    if (a === null) return "null";
-    if (typeof a === "string") return a;
-    try { return JSON.stringify(a, null, 2); } catch { return Object.prototype.toString.call(a); }
-  }).join(" ");
-  __logs.push(prefix + formatted);
-};
-
-const __frozenConsole = Object.freeze({
-  log: (...args) => __pushLog("", args),
-  info: (...args) => __pushLog("[INFO] ", args),
-  warn: (...args) => __pushLog("[WARN] ", args),
-  error: (...args) => __pushLog("[ERROR] ", args),
-});
-
+// Zero host functions or host objects are injected into __sandboxEnv.
 const __sandboxEnv = Object.create(null);
-__sandboxEnv.console = __frozenConsole;
 
 const __ctx = __vm.createContext(__sandboxEnv, {
   name: "universal-ai-sandbox",
   codeGeneration: { strings: false, wasm: false },
 });
 
-// Harden prototypes and strip constructor code-gen inside the isolated VM context
-__vm.runInContext(\`
+// Bootstrap pure VM-realm console (data-only channel) and freeze prototypes inside the VM.
+// Returned helper handle stays strictly private in the host runner closure (never on globalThis).
+const __vmBootstrap = __vm.runInContext(\`
   "use strict";
-  Object.freeze(Object.prototype);
-  Object.freeze(Array.prototype);
-  Object.freeze(String.prototype);
-  Object.freeze(Number.prototype);
-  Object.freeze(Boolean.prototype);
-  Object.freeze(Function.prototype);
-  globalThis.globalThis = globalThis;
-  const __blockedFn = function() {
-    throw new Error("Dynamic code generation via Function constructor is disabled in sandbox.");
-  };
-  globalThis.Function = __blockedFn;
-  try {
-    const __asyncFnProto = Object.getPrototypeOf(async function() {});
-    if (__asyncFnProto && __asyncFnProto.constructor) {
-      Object.defineProperty(__asyncFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
-    }
-    const __genFnProto = Object.getPrototypeOf(function*() {});
-    if (__genFnProto && __genFnProto.constructor) {
-      Object.defineProperty(__genFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
-    }
-    const __asyncGenFnProto = Object.getPrototypeOf(async function*() {});
-    if (__asyncGenFnProto && __asyncGenFnProto.constructor) {
-      Object.defineProperty(__asyncGenFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
-    }
-    Object.defineProperty(Function.prototype, "constructor", { value: __blockedFn, writable: false, configurable: false });
-  } catch {}
+  (function() {
+    const _defineProperty = Object.defineProperty;
+    const _freeze = Object.freeze;
+    const _getProto = Object.getPrototypeOf;
+    const _objToString = Object.prototype.toString;
+    const _jsonStringify = JSON.stringify;
+    const _arrPush = Array.prototype.push;
+    const _arrMap = Array.prototype.map;
+    const _arrJoin = Array.prototype.join;
+    const _str = String;
+    const _logs = [];
+
+    const _formatOne = (a) => {
+      if (a === undefined) return "undefined";
+      if (a === null) return "null";
+      if (typeof a === "string") return a;
+      try {
+        const s = _jsonStringify(a, null, 2);
+        return s === undefined ? _str(a) : s;
+      } catch {
+        try { return _objToString.call(a); } catch { return "[Unserializable]"; }
+      }
+    };
+
+    const _pushLog = (prefix, args) => {
+      if (_logs.length >= 80) return;
+      let formatted = "";
+      try {
+        formatted = _arrJoin.call(_arrMap.call(args, _formatOne), " ");
+      } catch {
+        formatted = "[Log serialization error]";
+      }
+      _arrPush.call(_logs, prefix + formatted);
+    };
+
+    const _console = _freeze({
+      log: function() { _pushLog("", arguments); },
+      info: function() { _pushLog("[INFO] ", arguments); },
+      warn: function() { _pushLog("[WARN] ", arguments); },
+      error: function() { _pushLog("[ERROR] ", arguments); },
+    });
+
+    _defineProperty(globalThis, "console", {
+      value: _console,
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    });
+    _defineProperty(globalThis, "globalThis", {
+      value: globalThis,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+
+    const _nativeFunctionProto = Function.prototype;
+    const _blockedFn = function() {
+      throw new Error("Dynamic code generation via Function constructor is disabled in sandbox.");
+    };
+    // Preserve native Function.prototype so legitimate call/apply/bind and instanceof Function work
+    // without re-enabling dynamic code generation or exposing any host-realm constructor.
+    try {
+      _defineProperty(_blockedFn, "prototype", {
+        value: _nativeFunctionProto,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    } catch {}
+    _freeze(_blockedFn);
+
+    try {
+      const _asyncFnProto = _getProto(async function() {});
+      if (_asyncFnProto) {
+        _defineProperty(_asyncFnProto, "constructor", { value: _blockedFn, writable: false, configurable: false });
+        _freeze(_asyncFnProto);
+      }
+      const _genFnProto = _getProto(function*() {});
+      if (_genFnProto) {
+        _defineProperty(_genFnProto, "constructor", { value: _blockedFn, writable: false, configurable: false });
+        _freeze(_genFnProto);
+      }
+      const _asyncGenFnProto = _getProto(async function*() {});
+      if (_asyncGenFnProto) {
+        _defineProperty(_asyncGenFnProto, "constructor", { value: _blockedFn, writable: false, configurable: false });
+        _freeze(_asyncGenFnProto);
+      }
+      _defineProperty(_nativeFunctionProto, "constructor", { value: _blockedFn, writable: false, configurable: false });
+    } catch {}
+
+    _defineProperty(globalThis, "Function", { value: _blockedFn, writable: false, configurable: false });
+
+    try { _freeze(Object.prototype); } catch {}
+    try { _freeze(Array.prototype); } catch {}
+    try { _freeze(String.prototype); } catch {}
+    try { _freeze(Number.prototype); } catch {}
+    try { _freeze(Boolean.prototype); } catch {}
+    try { _freeze(_nativeFunctionProto); } catch {}
+    try { _freeze(Promise.prototype); } catch {}
+    try { _freeze(Promise); } catch {}
+    try { _freeze(RegExp.prototype); } catch {}
+    try { _freeze(Date.prototype); } catch {}
+    try { _freeze(Map.prototype); } catch {}
+    try { _freeze(Set.prototype); } catch {}
+    try { _freeze(JSON); } catch {}
+
+    const _serializeValue = (res) => {
+      if (res === undefined) return "";
+      try {
+        return typeof res === "string" ? res : (_jsonStringify(res, null, 2) ?? _str(res));
+      } catch {
+        try { return _str(res); } catch { return "[Unserializable]"; }
+      }
+    };
+
+    const _extractError = (err) => {
+      try {
+        return err && err.message ? _str(err.message) : _str(err);
+      } catch {
+        return "Unknown sandbox error";
+      }
+    };
+
+    return _freeze({
+      serializeSuccess: (res) => _jsonStringify({
+        success: true,
+        stdout: _logs,
+        returnValue: _serializeValue(res),
+      }),
+      serializeError: (err) => _jsonStringify({
+        success: false,
+        stdout: _logs,
+        error: _extractError(err),
+      }),
+    });
+  })()
 \`, __ctx);
 
 const __userCode = ${serializedUserCode};
 const __wrappedScript = "(async function() {\\n" + __userCode + "\\n})()";
 
-Promise.resolve().then(() => {
-  return __vm.runInContext(__wrappedScript, __ctx, { timeout: ${EXECUTION_TIMEOUT_MS}, breakOnSigint: true });
-}).then(res => {
-  let serialized = "";
-  if (res !== undefined) {
-    try {
-      serialized = typeof res === "string" ? res : JSON.stringify(res, null, 2);
-    } catch {
-      serialized = String(res);
+const __writeEnvelope = (ok, valOrErr) => {
+  try {
+    const raw = ok ? __vmBootstrap.serializeSuccess(valOrErr) : __vmBootstrap.serializeError(valOrErr);
+    if (typeof raw === "string") {
+      __stdoutWrite(raw);
+      return;
     }
+  } catch (serializeErr) {
+    const fallbackMsg = serializeErr && serializeErr.message ? String(serializeErr.message) : String(serializeErr);
+    __stdoutWrite(JSON.stringify({ success: false, stdout: [], error: fallbackMsg }));
+    return;
   }
-  __stdoutWrite(JSON.stringify({ success: true, stdout: __logs, returnValue: serialized }));
-}).catch(err => {
+  __stdoutWrite(JSON.stringify({ success: false, stdout: [], error: "沙箱序列化输出无效。" }));
+};
+
+let __userScript;
+try {
+  // Compile separately so SyntaxError never runs user code and preserves stderr overflow behavior
+  __userScript = new __vm.Script(__wrappedScript, { filename: "sandbox-user.js" });
+} catch (err) {
   const errMsg = err && err.message ? String(err.message) : String(err);
   if (err && err.name === "SyntaxError" && typeof err.stack === "string") {
     __stderrWrite(err.stack + "\\n");
     __defer(() => {
-      __stdoutWrite(JSON.stringify({ success: false, stdout: __logs, error: errMsg }));
+      __stdoutWrite(JSON.stringify({ success: false, stdout: [], error: errMsg }));
     });
-    return;
+  } else {
+    __stdoutWrite(JSON.stringify({ success: false, stdout: [], error: errMsg }));
   }
-  __stdoutWrite(JSON.stringify({ success: false, stdout: __logs, error: errMsg }));
-});
+}
+
+if (__userScript) {
+  let __vmResult;
+  try {
+    __vmResult = __userScript.runInContext(__ctx, { timeout: ${EXECUTION_TIMEOUT_MS}, breakOnSigint: true });
+    if (__isPromise(__vmResult)) {
+      // Use HOST-realm Promise.prototype.then directly so user code cannot hijack .then callbacks
+      __hostPromiseThen.call(
+        __vmResult,
+        (res) => __writeEnvelope(true, res),
+        (err) => __writeEnvelope(false, err)
+      );
+    } else {
+      __writeEnvelope(true, __vmResult);
+    }
+  } catch (err) {
+    __writeEnvelope(false, err);
+  }
+}
 `;
 
   try {
@@ -552,8 +708,22 @@ Promise.resolve().then(() => {
 
       // Spawn child with OS-level Node permission isolation (read-only single script file,
       // zero FS write, zero child_process, zero worker_threads, zero native addons),
-      // V8 memory cap (--max-old-space-size=128), empty env, and detached process group (POSIX).
-      const nodeArgs = buildSandboxNodeArgs(scriptPath);
+      // --disallow-code-generation-from-strings, V8 memory cap (--max-old-space-size=128),
+      // empty env, and detached process group (POSIX). Fails closed if permission mode unavailable.
+      let nodeArgs: string[];
+      try {
+        nodeArgs = buildSandboxNodeArgs(scriptPath);
+      } catch (isoErr) {
+        removeTempDirSyncSafe(tempDir);
+        resolve({
+          success: false,
+          stdout: [],
+          returnValue: "",
+          durationMs: Date.now() - start,
+          error: isoErr instanceof Error ? isoErr.message : String(isoErr),
+        });
+        return;
+      }
       const child = spawn(process.execPath, nodeArgs, {
         stdio: ["ignore", "pipe", "pipe"],
         env: Object.create(null),
