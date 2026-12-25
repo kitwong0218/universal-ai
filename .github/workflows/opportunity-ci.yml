@@ -40,3 +40,22 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+      - name: Run live HTTP security integration tests
+        env:
+          PORT: "3000"
+          HOST: "127.0.0.1"
+          NODE_ENV: "production"
+        run: |
+          export SESSION_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
+          npm run start > /tmp/uai-ci-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true; wait $SERVER_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3000/api/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:3000/api/health > /dev/null
+          npm run test:integration

@@ -47,6 +47,7 @@ export interface StoredChatSession {
 
 export interface StoredMemoryItem {
   id: string;
+  ownerSessionId?: string;
   schemaVersion: number;
   title: string;
   category: "knowledge" | "project" | "progress";
@@ -55,6 +56,9 @@ export interface StoredMemoryItem {
   authorized: boolean;
   source: "manual" | "agent_proposed";
   verified: boolean;
+  verifiedByServer?: boolean;
+  verifiedEvidenceRef?: string;
+  verifiedAt?: string;
   confidence: "verified" | "provisional" | "user_asserted";
   conflictWarning?: string;
   createdAt: string;
@@ -118,29 +122,6 @@ export function resolveSafeSessionFilePath(sessionId: string): string {
         400,
         "UNSAFE_STORAGE_TARGET",
         "存储目标文件类型异常，已拒绝访问。"
-      );
-    }
-  }
-  return resolved;
-}
-
-function resolveMemoriesFilePath(fileName: "memories.json" | "verified_memories.json"): string {
-  const memDir = getSubdir("memories");
-  const resolved = path.resolve(memDir, fileName);
-  if (!resolved.startsWith(memDir + path.sep)) {
-    throw new LocalStorageSecurityError(
-      400,
-      "PATH_TRAVERSAL_BLOCKED",
-      "检测到非法路径访问，已拒绝请求。"
-    );
-  }
-  if (fs.existsSync(resolved)) {
-    const stat = fs.lstatSync(resolved);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new LocalStorageSecurityError(
-        400,
-        "UNSAFE_STORAGE_TARGET",
-        "记忆存储目标文件类型异常，已拒绝访问。"
       );
     }
   }
@@ -291,7 +272,14 @@ function sanitizeSessionPayload(raw: unknown): StoredChatSession {
   };
 }
 
-function sanitizeMemoryItem(raw: unknown): StoredMemoryItem | null {
+function sanitizeMemoryItem(
+  raw: unknown,
+  options?: {
+    existing?: StoredMemoryItem;
+    ownerSessionId?: string;
+    trustMode?: "untrusted_client" | "persisted_disk";
+  }
+): StoredMemoryItem | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const id = typeof obj.id === "string" ? obj.id.trim() : "";
@@ -300,8 +288,15 @@ function sanitizeMemoryItem(raw: unknown): StoredMemoryItem | null {
   const content = sanitizeString(obj.content, 4000);
   if (!title || !content) return null;
 
+  const existing = options?.existing;
+  const trustMode = options?.trustMode ?? "untrusted_client";
+
+  // Immutable provenance: once a memory is marked agent_proposed, a caller can NEVER spoof it to manual.
   const source: StoredMemoryItem["source"] =
-    obj.source === "agent_proposed" ? "agent_proposed" : "manual";
+    existing?.source === "agent_proposed" || obj.source === "agent_proposed"
+      ? "agent_proposed"
+      : "manual";
+
   const category: StoredMemoryItem["category"] = VALID_CATEGORIES.has(String(obj.category))
     ? (obj.category as StoredMemoryItem["category"])
     : "knowledge";
@@ -313,40 +308,83 @@ function sanitizeMemoryItem(raw: unknown): StoredMemoryItem | null {
         .slice(0, 6)
     : [];
 
-  let verified = Boolean(obj.verified);
-  let confidence: StoredMemoryItem["confidence"] =
-    obj.confidence === "verified" ||
-    obj.confidence === "provisional" ||
-    obj.confidence === "user_asserted"
-      ? obj.confidence
-      : verified
-        ? "verified"
-        : "provisional";
+  let verified = false;
+  let verifiedByServer = false;
+  let verifiedEvidenceRef: string | undefined;
+  let verifiedAt: string | undefined;
+  let authorized = false;
+  let confidence: StoredMemoryItem["confidence"] = "provisional";
 
-  // Strict security invariant: agent_proposed memories can NEVER self-promote to verified,
-  // regardless of caller-supplied schemaVersion!
+  if (trustMode === "persisted_disk") {
+    // Reject cross-owner record if ownerSessionId was tampered inside an owner-scoped file
+    if (
+      typeof obj.ownerSessionId === "string" &&
+      obj.ownerSessionId.trim() &&
+      options?.ownerSessionId &&
+      obj.ownerSessionId.trim() !== options.ownerSessionId
+    ) {
+      return null;
+    }
+    // Reading our own server-owned JSON file: trust verified flag ONLY when verifiedByServer === true
+    if (source !== "agent_proposed" && obj.verified === true && obj.verifiedByServer === true) {
+      verified = true;
+      verifiedByServer = true;
+      verifiedEvidenceRef =
+        typeof obj.verifiedEvidenceRef === "string"
+          ? sanitizeSafeUrl(obj.verifiedEvidenceRef) ?? undefined
+          : undefined;
+      verifiedAt = typeof obj.verifiedAt === "string" ? obj.verifiedAt : undefined;
+      confidence = "verified";
+    }
+    authorized = Boolean(obj.authorized);
+  } else {
+    // untrusted_client: NEVER accept client-supplied verified=true or authorized=true on new/imported items.
+    // Preserve server-verified / user-authorized state ONLY if the record already exists on server with unchanged content.
+    if (existing) {
+      const contentUnchanged = existing.title === title && existing.content === content;
+      if (contentUnchanged && existing.source !== "agent_proposed" && existing.verified && existing.verifiedByServer) {
+        verified = true;
+        verifiedByServer = true;
+        verifiedEvidenceRef = existing.verifiedEvidenceRef;
+        verifiedAt = existing.verifiedAt;
+        confidence = "verified";
+      }
+      if (contentUnchanged && existing.authorized) {
+        authorized = true;
+      }
+    }
+  }
+
+  // Absolute invariant: agent_proposed memories can NEVER be verified or promoted to confidence="verified"
   if (source === "agent_proposed") {
     verified = false;
+    verifiedByServer = false;
+    verifiedEvidenceRef = undefined;
+    verifiedAt = undefined;
     confidence = "provisional";
   }
 
   const now = new Date().toISOString();
   return {
     id,
+    ...(options?.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
     schemaVersion: 2,
     title,
     category,
     content,
     tags,
-    authorized: Boolean(obj.authorized),
+    authorized,
     source,
     verified,
+    ...(verifiedByServer ? { verifiedByServer: true } : {}),
+    ...(verifiedEvidenceRef ? { verifiedEvidenceRef } : {}),
+    ...(verifiedAt ? { verifiedAt } : {}),
     confidence,
     ...(typeof obj.conflictWarning === "string"
       ? { conflictWarning: sanitizeString(obj.conflictWarning, 240) }
       : {}),
-    createdAt: typeof obj.createdAt === "string" ? obj.createdAt : now,
-    updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : now,
+    createdAt: existing?.createdAt ?? (typeof obj.createdAt === "string" ? obj.createdAt : now),
+    updatedAt: now,
   };
 }
 
@@ -475,12 +513,65 @@ export function deleteStoredSessionForOwner(
   return deleteStoredSession(sessionId);
 }
 
-export function sanitizeUntrustedMemories(rawItems: unknown): StoredMemoryItem[] {
+function getOwnerScopeDir(ownerSessionId: string): string {
+  if (!ownerSessionId || typeof ownerSessionId !== "string" || !VALID_ID_RE.test(ownerSessionId)) {
+    throw new LocalStorageSecurityError(403, "SESSION_REQUIRED", "缺少合法的会话身份。");
+  }
+  const root = getLocalDataRoot();
+  const usersDir = path.resolve(root, "users");
+  if (!usersDir.startsWith(root + path.sep)) {
+    throw new LocalStorageSecurityError(500, "STORAGE_CONFIG_ERROR", "本地用户目录配置非法。");
+  }
+  const ownerHash = crypto.createHash("sha256").update(ownerSessionId, "utf-8").digest("hex").slice(0, 32);
+  const ownerDir = path.resolve(usersDir, ownerHash);
+  if (!ownerDir.startsWith(usersDir + path.sep)) {
+    throw new LocalStorageSecurityError(400, "PATH_TRAVERSAL_BLOCKED", "检测到非法路径访问。");
+  }
+  fs.mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
+  return ownerDir;
+}
+
+function resolveOwnerJsonPath(
+  ownerSessionId: string,
+  fileName: "memories.json" | "verified_memories.json" | "external_tools.json"
+): string {
+  const dir = getOwnerScopeDir(ownerSessionId);
+  const resolved = path.resolve(dir, fileName);
+  if (!resolved.startsWith(dir + path.sep)) {
+    throw new LocalStorageSecurityError(400, "PATH_TRAVERSAL_BLOCKED", "检测到非法路径访问。");
+  }
+  if (fs.existsSync(resolved)) {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new LocalStorageSecurityError(400, "UNSAFE_STORAGE_TARGET", "存储目标文件类型异常。");
+    }
+  }
+  return resolved;
+}
+
+export function sanitizeUntrustedMemories(
+  rawItems: unknown,
+  ownerSessionId?: string
+): StoredMemoryItem[] {
   if (!Array.isArray(rawItems)) return [];
+  const existingMap = new Map<string, StoredMemoryItem>();
+  if (ownerSessionId && VALID_ID_RE.test(ownerSessionId)) {
+    for (const item of listStoredMemoriesForOwner(ownerSessionId).items) {
+      existingMap.set(item.id, item);
+    }
+  }
   const seen = new Set<string>();
   const cleanItems: StoredMemoryItem[] = [];
   for (const entry of rawItems.slice(0, MAX_MEMORIES)) {
-    const clean = sanitizeMemoryItem(entry);
+    const rawId =
+      entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).id === "string"
+        ? String((entry as Record<string, unknown>).id).trim()
+        : "";
+    const clean = sanitizeMemoryItem(entry, {
+      existing: rawId ? existingMap.get(rawId) : undefined,
+      ownerSessionId,
+      trustMode: "untrusted_client",
+    });
     if (!clean || seen.has(clean.id)) continue;
     seen.add(clean.id);
     cleanItems.push(clean);
@@ -488,11 +579,11 @@ export function sanitizeUntrustedMemories(rawItems: unknown): StoredMemoryItem[]
   return cleanItems;
 }
 
-export function listStoredMemories(): {
+export function listStoredMemoriesForOwner(ownerSessionId: string): {
   items: StoredMemoryItem[];
   verifiedItems: StoredMemoryItem[];
 } {
-  const allPath = resolveMemoriesFilePath("memories.json");
+  const allPath = resolveOwnerJsonPath(ownerSessionId, "memories.json");
   const raw = readJsonFileSafe<{ schemaVersion?: number; items?: unknown[] } | unknown[]>(allPath);
   const list = Array.isArray(raw)
     ? raw
@@ -502,57 +593,165 @@ export function listStoredMemories(): {
 
   const seen = new Set<string>();
   const items: StoredMemoryItem[] = [];
-  for (const entry of list) {
-    const clean = sanitizeMemoryItem(entry);
+  for (const entry of list.slice(0, MAX_MEMORIES)) {
+    const clean = sanitizeMemoryItem(entry, { ownerSessionId, trustMode: "persisted_disk" });
     if (!clean || seen.has(clean.id)) continue;
     seen.add(clean.id);
     items.push(clean);
   }
-  const verifiedItems = items.filter((item) => item.verified);
+  const verifiedItems = items.filter((item) => item.verified && item.verifiedByServer === true);
   return { items, verifiedItems };
 }
 
-export function saveStoredMemories(rawItems: unknown): {
+function writeOwnerMemories(ownerSessionId: string, items: StoredMemoryItem[]): {
+  items: StoredMemoryItem[];
+  verifiedCount: number;
+} {
+  const verifiedItems = items.filter((item) => item.verified && item.verifiedByServer === true);
+  const now = new Date().toISOString();
+  const allPath = resolveOwnerJsonPath(ownerSessionId, "memories.json");
+  const verifiedPath = resolveOwnerJsonPath(ownerSessionId, "verified_memories.json");
+  atomicWriteJson(allPath, { schemaVersion: 2, updatedAt: now, ownerSessionId, items }, MAX_MEMORIES_BYTES);
+  atomicWriteJson(
+    verifiedPath,
+    { schemaVersion: 2, updatedAt: now, ownerSessionId, items: verifiedItems },
+    MAX_MEMORIES_BYTES
+  );
+  return { items, verifiedCount: verifiedItems.length };
+}
+
+export function saveStoredMemoriesForOwner(
+  rawItems: unknown,
+  ownerSessionId: string
+): {
   items: StoredMemoryItem[];
   verifiedCount: number;
 } {
   if (!Array.isArray(rawItems)) {
     throw new LocalStorageSecurityError(400, "INVALID_MEMORIES", "记忆列表必须为数组。");
   }
+  const existingMap = new Map<string, StoredMemoryItem>();
+  for (const existing of listStoredMemoriesForOwner(ownerSessionId).items) {
+    existingMap.set(existing.id, existing);
+  }
 
   const seen = new Set<string>();
   const items: StoredMemoryItem[] = [];
   for (const entry of rawItems.slice(0, MAX_MEMORIES)) {
-    const clean = sanitizeMemoryItem(entry);
+    const rawObj = entry && typeof entry === "object" && !Array.isArray(entry)
+      ? (entry as Record<string, unknown>)
+      : null;
+    const rawId = rawObj && typeof rawObj.id === "string" ? rawObj.id.trim() : "";
+    const existing = rawId ? existingMap.get(rawId) : undefined;
+    const clean = sanitizeMemoryItem(entry, {
+      existing,
+      ownerSessionId,
+      trustMode: "untrusted_client",
+    });
     if (!clean || seen.has(clean.id)) continue;
     seen.add(clean.id);
     items.push(clean);
   }
 
-  const verifiedItems = items.filter((item) => item.verified);
+  return writeOwnerMemories(ownerSessionId, items);
+}
+
+export function authorizeStoredMemoryForOwner(
+  memoryId: string,
+  authorized: boolean,
+  ownerSessionId: string
+): StoredMemoryItem | null {
+  if (!VALID_ID_RE.test(String(memoryId || "").trim())) {
+    throw new LocalStorageSecurityError(400, "INVALID_MEMORY_ID", "非法的记忆条目 ID。");
+  }
+  const { items } = listStoredMemoriesForOwner(ownerSessionId);
+  const idx = items.findIndex((item) => item.id === memoryId.trim());
+  if (idx === -1) return null;
+  const updated: StoredMemoryItem = {
+    ...items[idx],
+    authorized: Boolean(authorized),
+    ownerSessionId,
+    updatedAt: new Date().toISOString(),
+  };
+  items[idx] = updated;
+  writeOwnerMemories(ownerSessionId, items);
+  return updated;
+}
+
+export function verifyStoredMemoryByServer(
+  memoryId: string,
+  ownerSessionId: string,
+  evidenceRef: string
+): StoredMemoryItem | null {
+  if (!VALID_ID_RE.test(String(memoryId || "").trim())) {
+    throw new LocalStorageSecurityError(400, "INVALID_MEMORY_ID", "非法的记忆条目 ID。");
+  }
+  const safeEvidenceUrl = sanitizeSafeUrl(evidenceRef);
+  if (!safeEvidenceUrl) {
+    throw new LocalStorageSecurityError(400, "INVALID_VERIFICATION_EVIDENCE", "服务端核验必须提供合法的 http/https 证据来源。");
+  }
+  const { items } = listStoredMemoriesForOwner(ownerSessionId);
+  const idx = items.findIndex((item) => item.id === memoryId.trim());
+  if (idx === -1) return null;
+  const prev = items[idx];
+  if (prev.source === "agent_proposed") {
+    throw new LocalStorageSecurityError(
+      403,
+      "AGENT_PROPOSED_CANNOT_VERIFY",
+      "agent_proposed 提议不得直接提升为已核验记忆，请先由用户核实录入。"
+    );
+  }
   const now = new Date().toISOString();
+  const updated: StoredMemoryItem = {
+    ...prev,
+    verified: true,
+    verifiedByServer: true,
+    verifiedEvidenceRef: safeEvidenceUrl,
+    verifiedAt: now,
+    confidence: "verified",
+    ownerSessionId,
+    updatedAt: now,
+  };
+  items[idx] = updated;
+  writeOwnerMemories(ownerSessionId, items);
+  return updated;
+}
 
-  const allPath = resolveMemoriesFilePath("memories.json");
-  const verifiedPath = resolveMemoriesFilePath("verified_memories.json");
+export function deleteStoredMemoryForOwner(
+  memoryId: string,
+  ownerSessionId: string
+): boolean {
+  if (!VALID_ID_RE.test(String(memoryId || "").trim())) {
+    throw new LocalStorageSecurityError(400, "INVALID_MEMORY_ID", "非法的记忆条目 ID。");
+  }
+  const { items } = listStoredMemoriesForOwner(ownerSessionId);
+  const next = items.filter((item) => item.id !== memoryId.trim());
+  if (next.length === items.length) return false;
+  writeOwnerMemories(ownerSessionId, next);
+  return true;
+}
 
-  atomicWriteJson(
-    allPath,
-    { schemaVersion: 2, updatedAt: now, items },
-    MAX_MEMORIES_BYTES
-  );
-  atomicWriteJson(
-    verifiedPath,
-    { schemaVersion: 2, updatedAt: now, items: verifiedItems },
-    MAX_MEMORIES_BYTES
-  );
+export function listStoredMemories(ownerSessionId: string): {
+  items: StoredMemoryItem[];
+  verifiedItems: StoredMemoryItem[];
+} {
+  return listStoredMemoriesForOwner(ownerSessionId);
+}
 
-  return { items, verifiedCount: verifiedItems.length };
+export function saveStoredMemories(
+  rawItems: unknown,
+  ownerSessionId: string
+): {
+  items: StoredMemoryItem[];
+  verifiedCount: number;
+} {
+  return saveStoredMemoriesForOwner(rawItems, ownerSessionId);
 }
 
 const MAX_EXTERNAL_TOOLS = 20;
 const MAX_EXTERNAL_TOOLS_BYTES = 256 * 1024;
 
-function resolveRootJsonPath(fileName: "external_tools.json" | "whatsapp_state.json"): string {
+function resolveRootJsonPath(fileName: "whatsapp_state.json"): string {
   const root = getLocalDataRoot();
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const resolved = path.resolve(root, fileName);
@@ -615,8 +814,8 @@ function sanitizeExternalToolConfig(raw: unknown): ExternalToolConfig | null {
   };
 }
 
-export function listStoredExternalTools(): ExternalToolConfig[] {
-  const filePath = resolveRootJsonPath("external_tools.json");
+export function listStoredExternalToolsForOwner(ownerSessionId: string): ExternalToolConfig[] {
+  const filePath = resolveOwnerJsonPath(ownerSessionId, "external_tools.json");
   const raw = readJsonFileSafe<{ tools?: unknown[] } | unknown[]>(filePath);
   const list = Array.isArray(raw)
     ? raw
@@ -634,7 +833,10 @@ export function listStoredExternalTools(): ExternalToolConfig[] {
   return tools;
 }
 
-export function saveStoredExternalTools(rawTools: unknown): ExternalToolConfig[] {
+export function saveStoredExternalToolsForOwner(
+  rawTools: unknown,
+  ownerSessionId: string
+): ExternalToolConfig[] {
   if (!Array.isArray(rawTools)) {
     throw new LocalStorageSecurityError(400, "INVALID_EXTERNAL_TOOLS", "外部工具配置必须为数组。");
   }
@@ -646,13 +848,38 @@ export function saveStoredExternalTools(rawTools: unknown): ExternalToolConfig[]
     seen.add(clean.id);
     tools.push(clean);
   }
-  const filePath = resolveRootJsonPath("external_tools.json");
+  const filePath = resolveOwnerJsonPath(ownerSessionId, "external_tools.json");
   atomicWriteJson(
     filePath,
-    { schemaVersion: 1, updatedAt: new Date().toISOString(), tools },
+    { schemaVersion: 1, updatedAt: new Date().toISOString(), ownerSessionId, tools },
     MAX_EXTERNAL_TOOLS_BYTES
   );
   return tools;
+}
+
+export function deleteStoredExternalToolForOwner(
+  toolId: string,
+  ownerSessionId: string
+): boolean {
+  if (!VALID_ID_RE.test(String(toolId || "").trim())) {
+    throw new LocalStorageSecurityError(400, "INVALID_TOOL_ID", "非法的工具 ID。");
+  }
+  const tools = listStoredExternalToolsForOwner(ownerSessionId);
+  const next = tools.filter((t) => t.id !== toolId.trim());
+  if (next.length === tools.length) return false;
+  saveStoredExternalToolsForOwner(next, ownerSessionId);
+  return true;
+}
+
+export function listStoredExternalTools(ownerSessionId: string): ExternalToolConfig[] {
+  return listStoredExternalToolsForOwner(ownerSessionId);
+}
+
+export function saveStoredExternalTools(
+  rawTools: unknown,
+  ownerSessionId: string
+): ExternalToolConfig[] {
+  return saveStoredExternalToolsForOwner(rawTools, ownerSessionId);
 }
 
 export interface PersistedWhatsAppState {

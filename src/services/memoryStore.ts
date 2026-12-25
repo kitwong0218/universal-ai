@@ -289,7 +289,8 @@ export function parseAndSanitizeMemoryImport(
       : [];
 
     const now = new Date().toISOString();
-    // Security: Always ignore incoming verified / confidence / authorized / spoofed source fields
+    // Security: Always ignore incoming verified / confidence / authorized / spoofed source fields.
+    // Neither manual nor agent_proposed imports grant any trust (always verified=false, authorized=false, provisional).
     additions.push({
       id: finalId,
       schemaVersion: MEMORY_SCHEMA_VERSION,
@@ -358,11 +359,8 @@ export const localMemoryRepository: MemoryRepository = {
     const items = readStorage();
     const conflictCheck = checkMemoryConflict(input, items);
     const now = new Date().toISOString();
-    const resolvedVerified = input.source === "agent_proposed" ? false : Boolean(input.verified);
-    const resolvedConfidence =
-      input.source === "agent_proposed"
-        ? "provisional"
-        : input.confidence ?? (resolvedVerified ? "verified" : "provisional");
+    const resolvedVerified = false;
+    const resolvedConfidence: MemoryItem["confidence"] = "provisional";
     const item: MemoryItem = {
       id: generateId(),
       schemaVersion: MEMORY_SCHEMA_VERSION,
@@ -390,24 +388,22 @@ export const localMemoryRepository: MemoryRepository = {
     const idx = items.findIndex((item) => item.id === id);
     if (idx === -1) return null;
     const prev = items[idx];
+    // Security invariant: once a memory is marked agent_proposed, source CANNOT be spoofed to manual.
     const nextSource: MemoryItem["source"] =
-      patch.source === "agent_proposed" ? "agent_proposed" : patch.source === "manual" ? "manual" : prev.source;
+      prev.source === "agent_proposed" || patch.source === "agent_proposed"
+        ? "agent_proposed"
+        : "manual";
+    // Client-side update may never self-promote verified=true (must come from server verification).
+    // If title/content changes, reset verified back to false/provisional.
+    const contentChanged =
+      (typeof patch.title === "string" && patch.title !== prev.title) ||
+      (typeof patch.content === "string" && patch.content !== prev.content);
     const nextVerified =
-      nextSource === "agent_proposed"
-        ? false
-        : typeof patch.verified === "boolean"
-          ? patch.verified
-          : prev.verified;
+      nextSource === "agent_proposed" || contentChanged ? false : prev.verified;
     const nextConfidence: MemoryItem["confidence"] =
-      nextSource === "agent_proposed"
+      nextSource === "agent_proposed" || !nextVerified
         ? "provisional"
-        : patch.confidence === "verified" ||
-            patch.confidence === "provisional" ||
-            patch.confidence === "user_asserted"
-          ? patch.confidence
-          : nextVerified
-            ? prev.confidence
-            : "provisional";
+        : prev.confidence;
     const updated: MemoryItem = {
       ...prev,
       ...patch,

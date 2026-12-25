@@ -27,6 +27,7 @@ import {
   fetchStoredSessions,
   renameSessionOnDisk,
   saveExternalToolsToDisk,
+  authorizeMemoryOnDisk,
   saveMemoriesToDisk,
   saveSessionToDisk,
 } from "./services/api";
@@ -368,7 +369,9 @@ export default function App() {
     });
     setMemories((prev) => {
       const next = [saved, ...prev];
-      syncMemoriesToDisk(next);
+      void saveMemoriesToDisk(next)
+        .then(() => authorizeMemoryOnDisk(saved.id, true))
+        .catch(() => undefined);
       return next;
     });
 
@@ -428,7 +431,9 @@ export default function App() {
     if (updated) {
       setMemories((prev) => {
         const next = prev.map((m) => (m.id === id ? updated : m));
-        syncMemoriesToDisk(next);
+        void saveMemoriesToDisk(next)
+          .then(() => authorizeMemoryOnDisk(id, nextValue))
+          .catch(() => undefined);
         return next;
       });
     }

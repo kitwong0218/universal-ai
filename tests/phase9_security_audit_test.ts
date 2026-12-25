@@ -405,7 +405,7 @@ async function main() {
         JSON.parse(
           '{"id":"ext_pp_1","name":"PP Test","description":"desc","url":"https://93.184.216.34/api","method":"GET","headers":{"__proto__":{"polluted_audit_test":"yes"},"constructor":"bad","X-Safe":"ok"}}'
         ),
-      ]);
+      ], "audit-owner-pp");
       assert(
         "7.1 外部工具 headers 过滤 __proto__/constructor 不污染全局原型",
         ({} as any).polluted_audit_test === pollutedBefore

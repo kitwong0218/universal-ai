@@ -7,6 +7,7 @@ import { formatConfirmationPrompt, type PendingConfirmation } from "./confirmati
 
 export interface ScheduledTask {
   id: string;
+  ownerSessionId: string;
   name: string;
   prompt: string;
   intervalMinutes?: number;
@@ -14,10 +15,29 @@ export interface ScheduledTask {
   enabled: boolean;
   lastRunAt?: string;
   nextRunAt: string;
-  lastStatus?: "success" | "failed" | "skipped_quota" | "pending_confirmation";
+  lastStatus?: "success" | "failed" | "skipped_quota" | "skipped_unowned" | "pending_confirmation";
   consecutiveFailures?: number;
   lastResultPreview?: string;
   createdAt: string;
+}
+
+export const LEGACY_UNOWNED_SESSION_ID = "legacy-unowned";
+const VALID_OWNER_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
+
+export function isValidSchedulerOwnerId(raw: unknown): raw is string {
+  return (
+    typeof raw === "string" &&
+    VALID_OWNER_SESSION_ID_RE.test(raw.trim()) &&
+    raw.trim() !== LEGACY_UNOWNED_SESSION_ID
+  );
+}
+
+function assertValidSchedulerOwnerId(raw: unknown): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!isValidSchedulerOwnerId(trimmed)) {
+    throw new Error("定时任务必须绑定合法的 ownerSessionId，禁止创建或访问无归属任务。");
+  }
+  return trimmed;
 }
 
 export type SchedulerTaskRunnerOutput =
@@ -98,15 +118,26 @@ function loadTasks(): ScheduledTask[] {
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is ScheduledTask =>
-        Boolean(item) &&
-        typeof item === "object" &&
-        typeof item.id === "string" &&
-        typeof item.name === "string" &&
-        typeof item.prompt === "string" &&
-        typeof item.nextRunAt === "string"
-    );
+    return parsed
+      .filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof item.id === "string" &&
+          typeof item.name === "string" &&
+          typeof item.prompt === "string" &&
+          typeof item.nextRunAt === "string"
+      )
+      .map((item) => {
+        const rawOwner = typeof item.ownerSessionId === "string" ? item.ownerSessionId.trim() : "";
+        const ownerSessionId = isValidSchedulerOwnerId(rawOwner)
+          ? rawOwner
+          : LEGACY_UNOWNED_SESSION_ID;
+        return {
+          ...(item as unknown as ScheduledTask),
+          ownerSessionId,
+        };
+      });
   } catch {
     return [];
   }
@@ -116,21 +147,35 @@ function saveTasks(tasks: ScheduledTask[]): void {
   atomicWriteJson(getSchedulesFilePath(), tasks);
 }
 
+export function listScheduledTasksForOwner(ownerSessionId: string): ScheduledTask[] {
+  const owner = assertValidSchedulerOwnerId(ownerSessionId);
+  return loadTasks()
+    .filter((t) => t.ownerSessionId === owner)
+    .sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt));
+}
+
+export function getSchedulerCountForOwner(ownerSessionId: string): number {
+  const owner = assertValidSchedulerOwnerId(ownerSessionId);
+  return loadTasks().filter((t) => t.ownerSessionId === owner && t.enabled !== false).length;
+}
+
 export function listScheduledTasks(): ScheduledTask[] {
   return loadTasks().sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt));
 }
 
 export function getSchedulerCount(): number {
-  return loadTasks().filter((t) => t.enabled !== false).length;
+  return loadTasks().filter((t) => t.enabled !== false && isValidSchedulerOwnerId(t.ownerSessionId)).length;
 }
 
-export function createScheduledTask(params: {
+export function createScheduledTaskForOwner(params: {
+  ownerSessionId: string;
   name: string;
   prompt: string;
   intervalMinutes?: number;
   dailyTime?: string;
   now?: Date;
 }): ScheduledTask {
+  const ownerSessionId = assertValidSchedulerOwnerId(params.ownerSessionId);
   const name = String(params.name || "").trim().slice(0, 100);
   const prompt = String(params.prompt || "").trim().slice(0, 2000);
   if (!name || !prompt) {
@@ -162,6 +207,7 @@ export function createScheduledTask(params: {
   const now = params.now ?? new Date();
   const task: ScheduledTask = {
     id: `sch_${crypto.randomBytes(5).toString("hex")}`,
+    ownerSessionId,
     name,
     prompt,
     intervalMinutes,
@@ -176,27 +222,45 @@ export function createScheduledTask(params: {
   return task;
 }
 
-export function deleteScheduledTask(taskId: string): boolean {
+export function createScheduledTask(params: {
+  ownerSessionId: string;
+  name: string;
+  prompt: string;
+  intervalMinutes?: number;
+  dailyTime?: string;
+  now?: Date;
+}): ScheduledTask {
+  return createScheduledTaskForOwner(params);
+}
+
+export function deleteScheduledTaskForOwner(taskId: string, ownerSessionId: string): boolean {
+  const owner = assertValidSchedulerOwnerId(ownerSessionId);
   const trimmed = String(taskId || "").trim();
   if (!trimmed) return false;
   const tasks = loadTasks();
-  const next = tasks.filter((t) => t.id !== trimmed);
+  const next = tasks.filter((t) => !(t.id === trimmed && t.ownerSessionId === owner));
   if (next.length === tasks.length) return false;
   saveTasks(next);
   return true;
 }
 
+export function deleteScheduledTask(taskId: string, ownerSessionId: string): boolean {
+  return deleteScheduledTaskForOwner(taskId, ownerSessionId);
+}
+
 export async function runDueScheduledTasksNow(now: Date = new Date()): Promise<{
   executed: string[];
   skippedQuota: string[];
+  skippedUnowned: string[];
   failed: string[];
 }> {
   const executed: string[] = [];
   const skippedQuota: string[] = [];
+  const skippedUnowned: string[] = [];
   const failed: string[] = [];
 
   if (runningTick || !taskRunner) {
-    return { executed, skippedQuota, failed };
+    return { executed, skippedQuota, skippedUnowned, failed };
   }
 
   runningTick = true;
@@ -208,6 +272,25 @@ export async function runDueScheduledTasksNow(now: Date = new Date()): Promise<{
       if (task.enabled === false) continue;
       const dueMs = Date.parse(task.nextRunAt);
       if (Number.isNaN(dueMs) || dueMs > now.getTime()) continue;
+
+      if (!isValidSchedulerOwnerId(task.ownerSessionId)) {
+        task.lastRunAt = now.toISOString();
+        task.lastStatus = "skipped_unowned";
+        task.lastResultPreview = "已拒绝执行：任务缺少合法所有者身份（legacy-unowned）。";
+        task.nextRunAt = computeNextRunAt({
+          intervalMinutes: task.intervalMinutes,
+          dailyTime: task.dailyTime,
+          from: now,
+        });
+        skippedUnowned.push(task.id);
+        changed = true;
+        writeAppLog(
+          "WARN",
+          "scheduler",
+          `定时任务「${task.name}」(${task.id}) 因缺少合法 ownerSessionId 被拒绝执行。`
+        );
+        continue;
+      }
 
       const quotaCheck = canRunScheduledTask(now);
       if (!quotaCheck.allowed) {
@@ -322,7 +405,7 @@ export async function runDueScheduledTasksNow(now: Date = new Date()): Promise<{
     runningTick = false;
   }
 
-  return { executed, skippedQuota, failed };
+  return { executed, skippedQuota, skippedUnowned, failed };
 }
 
 export function startScheduler(): void {

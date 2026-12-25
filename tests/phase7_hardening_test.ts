@@ -185,10 +185,10 @@ async function main() {
           headers: {},
           enabled: true,
         },
-      ]);
+      ], "whatsapp-owner");
       assert.equal(savedTools.length, 1);
       assert.equal(savedTools[0].id, "tool_weather");
-      assert.equal(listStoredExternalTools().length, 1);
+      assert.equal(listStoredExternalTools("whatsapp-owner").length, 1);
 
       saveWhatsAppState({
         currentModelId: "ollama:qwen2.5:7b",
@@ -217,6 +217,7 @@ async function main() {
       const past = new Date(Date.now() - 60_000);
       const dueTime = new Date(Date.now() + 15 * 60_000);
       const tCfm = createScheduledTask({
+        ownerSessionId: "whatsapp-owner",
         name: "覆盖周报任务",
         prompt: "overwrite report",
         intervalMinutes: 10,
@@ -236,10 +237,11 @@ async function main() {
       const res1 = await runDueScheduledTasksNow(dueTime);
       assert.ok(res1.executed.includes(tCfm.id));
       assert.ok(pushed.some((m) => m.includes("已安全挂起等待审批") && m.includes("/confirm cfm_")));
-      deleteScheduledTask(tCfm.id);
+      deleteScheduledTask(tCfm.id, "whatsapp-owner");
 
       // Consecutive failure alert
       const tFail = createScheduledTask({
+        ownerSessionId: "whatsapp-owner",
         name: "故障巡检任务",
         prompt: "fail me",
         intervalMinutes: 10,
@@ -254,12 +256,13 @@ async function main() {
       assert.equal(updatedFail?.lastStatus, "failed");
       assert.equal(updatedFail?.consecutiveFailures, 1);
       assert.ok(pushed.some((m) => m.includes("执行失败告警") && m.includes("连续失败次数：1")));
-      deleteScheduledTask(tFail.id);
+      deleteScheduledTask(tFail.id, "whatsapp-owner");
 
       // Quota skip alert
       process.env.DAILY_QUOTA_THRESHOLD = "1";
       recordModelUsage({ provider: "gemini", model: "gemini-helium", isScheduled: true, now: dueTime });
       const tQuota = createScheduledTask({
+        ownerSessionId: "whatsapp-owner",
         name: "配额测试任务",
         prompt: "quota skip",
         intervalMinutes: 10,
@@ -268,7 +271,7 @@ async function main() {
       const res3 = await runDueScheduledTasksNow(dueTime);
       assert.ok(res3.skippedQuota.includes(tQuota.id));
       assert.ok(pushed.some((m) => m.includes("定时巡检已暂停（配额保护）")));
-      deleteScheduledTask(tQuota.id);
+      deleteScheduledTask(tQuota.id, "whatsapp-owner");
 
       setSchedulerTaskRunner(null);
       setSchedulerPushHandler(null);
@@ -304,7 +307,12 @@ async function main() {
       });
       assert.deepEqual(parseModelCommand("hello"), { isCommand: false, requestedModel: null });
 
-      const task = createScheduledTask({ name: "早报", prompt: "news", dailyTime: "08:30" });
+      const task = createScheduledTask({
+        ownerSessionId: "whatsapp-owner",
+        name: "早报",
+        prompt: "news",
+        dailyTime: "08:30",
+      });
       const listRes = handleSchedulesCommand("/schedules");
       assert.equal(listRes.handled, true);
       assert.ok(listRes.reply.includes(task.id));

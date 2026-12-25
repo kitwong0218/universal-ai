@@ -29,19 +29,29 @@ import {
 } from "./server/tools/sandbox.ts";
 import { callExternalApi } from "./server/tools/externalApi.ts";
 import { resolveExternalToolPolicy } from "./server/tools/definitions.ts";
+import {
+  consumeWriteAuthorization,
+  decideWriteAuthorization,
+  issueWriteAuthorization,
+} from "./server/tools/writeAuthorization.ts";
+import { createBoundedRateLimiter } from "./server/rateLimiter.ts";
 import { sanitizeString } from "./server/security.ts";
 import {
   LocalStorageSecurityError,
+  authorizeStoredMemoryForOwner,
+  deleteStoredExternalToolForOwner,
+  deleteStoredMemoryForOwner,
   deleteStoredSessionForOwner,
   getStoredSessionForOwner,
-  listStoredExternalTools,
-  listStoredMemories,
+  listStoredExternalToolsForOwner,
+  listStoredMemoriesForOwner,
   listStoredSessionsForOwner,
   renameStoredSessionForOwner,
   sanitizeUntrustedMemories,
-  saveStoredExternalTools,
-  saveStoredMemories,
+  saveStoredExternalToolsForOwner,
+  saveStoredMemoriesForOwner,
   saveStoredSessionForOwner,
+  verifyStoredMemoryByServer,
 } from "./server/storage/localStore.ts";
 import { cleanupOldLogs, getHostHealthMetrics, writeAppLog } from "./server/logger.ts";
 import { cleanupOldInboxFiles } from "./server/tools/workspaceFiles.ts";
@@ -73,8 +83,9 @@ import {
 } from "./server/tools/confirmationLock.ts";
 import { getUsageSnapshot } from "./server/tools/usageQuota.ts";
 import {
-  getSchedulerCount,
-  listScheduledTasks,
+  getSchedulerCountForOwner,
+  isValidSchedulerOwnerId,
+  listScheduledTasksForOwner,
   setSchedulerPushHandler,
   setSchedulerTaskRunner,
   startScheduler,
@@ -166,14 +177,18 @@ async function startServer() {
   setSchedulerPushHandler(sendWhatsAppOwnerText);
   setSecurityAlertPushHandler(sendWhatsAppOwnerText);
   setSchedulerTaskRunner(async (task) => {
-    const { verifiedItems } = listStoredMemories();
+    if (!isValidSchedulerOwnerId(task.ownerSessionId)) {
+      throw new Error(`定时任务 ${task.id} 缺少合法的 ownerSessionId，已拒绝执行以防跨用户数据泄露。`);
+    }
+    const ownerSessionId = task.ownerSessionId;
+    const { verifiedItems } = listStoredMemoriesForOwner(ownerSessionId);
     const res = await runOrchestrator({
       prompt: task.prompt,
       agentId: "orchestrator",
       memories: verifiedItems.filter((m) => m.authorized),
-      externalTools: listStoredExternalTools(),
+      externalTools: listStoredExternalToolsForOwner(ownerSessionId),
       executionContext: {
-        sessionId: "scheduler",
+        sessionId: ownerSessionId,
         workflowId: "proactive-schedule",
         taskId: task.id,
         isScheduled: true,
@@ -187,6 +202,7 @@ async function startServer() {
   });
 
   const app = express();
+  app.disable("x-powered-by");
   app.set("trust proxy", resolveTrustProxyConfig());
 
   // Security headers (intentionally omit X-Frame-Options for AI Studio iframe preview compatibility)
@@ -201,35 +217,25 @@ async function startServer() {
     next();
   });
 
-  // Lightweight in-memory sliding-window rate limiter for /api/* (protects against abuse/DoS)
-  const rateBuckets = new Map<string, number[]>();
-  const RATE_WINDOW_MS = 60_000;
-  const createRateLimiter = (maxRequests: number, scope: string) => {
-    return (req: RequestWithTrustedSession, res: express.Response, next: express.NextFunction) => {
-      const now = Date.now();
-      const actor = req.trustedSessionId || req.ip || req.socket.remoteAddress || "anon";
-      const key = `${scope}:${actor}`;
-      const existing = rateBuckets.get(key) ?? [];
-      const recent = existing.filter((ts) => now - ts < RATE_WINDOW_MS);
-      if (recent.length >= maxRequests) {
-        res.status(429).json({
-          error: "请求过于频繁，请稍后再试。",
-          code: "RATE_LIMITED",
-        });
-        return;
-      }
-      recent.push(now);
-      rateBuckets.set(key, recent);
-      if (rateBuckets.size > 2000) {
-        for (const [k, list] of rateBuckets.entries()) {
-          if (list.length === 0 || now - list[list.length - 1] >= RATE_WINDOW_MS) {
-            rateBuckets.delete(k);
-          }
-        }
-      }
-      next();
-    };
-  };
+  // Bounded dual-key (IP + session) sliding-window rate limiters with safe eviction
+  const apiRateLimiter = createBoundedRateLimiter({
+    scope: "api",
+    maxRequests: 180,
+    ipMaxRequests: 360,
+    maxKeys: 2000,
+  });
+  const codeExecRateLimiter = createBoundedRateLimiter({
+    scope: "code-exec",
+    maxRequests: 30,
+    ipMaxRequests: 60,
+    maxKeys: 1000,
+  });
+  const externalApiRateLimiter = createBoundedRateLimiter({
+    scope: "external-api",
+    maxRequests: 45,
+    ipMaxRequests: 90,
+    maxKeys: 1000,
+  });
 
   const isLoopbackRemote = (req: express.Request): boolean => {
     const addr = req.socket.remoteAddress || "";
@@ -252,15 +258,17 @@ async function startServer() {
   app.use(express.json({ limit: "1mb" }));
   app.use("/api", apiCsrfAndCorsMiddleware);
   app.use("/api", sessionMiddleware);
-  app.use("/api", createRateLimiter(180, "api"));
-  app.use("/api/tools/code-exec", createRateLimiter(30, "code-exec"));
-  app.use("/api/tools/external-api", createRateLimiter(45, "external-api"));
+  app.use("/api", apiRateLimiter.handler);
+  app.use("/api/tools/code-exec", codeExecRateLimiter.handler);
+  app.use("/api/tools/external-api", externalApiRateLimiter.handler);
 
-  // Health & platform status (never leaks secrets)
+  // Health & platform status (never leaks secrets; explicitly documents anonymous HMAC session model)
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
       platform: "Universal AI",
+      authModel: "anonymous_hmac_session",
+      isAuthenticatedUser: false,
       geminiConfigured: isGeminiConfigured(),
       defaultModel: DEFAULT_MODEL,
       availableModels: FREE_MODELS,
@@ -288,6 +296,10 @@ async function startServer() {
   app.post("/api/agent/chat", async (req: RequestWithTrustedSession, res) => {
     const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
     try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
       const body = req.body ?? {};
       const result = await runOrchestrator({
         prompt: String(body.prompt ?? ""),
@@ -295,7 +307,7 @@ async function startServer() {
         model: body.model,
         fallbackConfig: body.fallbackConfig,
         history: Array.isArray(body.history) ? body.history : [],
-        memories: sanitizeUntrustedMemories(body.memories),
+        memories: sanitizeUntrustedMemories(body.memories, req.trustedSessionId),
         externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
         toolToggles: body.toolToggles,
         signal: reqController.signal,
@@ -318,7 +330,7 @@ async function startServer() {
   });
 
   // Task Planner: Decompose Goal into Structured Steps
-  app.post("/api/planner/decompose", async (req, res) => {
+  app.post("/api/planner/decompose", async (req: RequestWithTrustedSession, res) => {
     const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
     try {
       const body = req.body ?? {};
@@ -326,7 +338,7 @@ async function startServer() {
         goal: String(body.goal ?? ""),
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: sanitizeUntrustedMemories(body.memories),
+        memories: sanitizeUntrustedMemories(body.memories, req.trustedSessionId),
         signal: reqController.signal,
       });
       res.json(plan);
@@ -354,7 +366,7 @@ async function startServer() {
         planId: sanitizeString(body.planId, 64) || "planner",
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: sanitizeUntrustedMemories(body.memories),
+        memories: sanitizeUntrustedMemories(body.memories, req.trustedSessionId),
         externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
         requireWriteConfirmation: true,
         signal: reqController.signal,
@@ -378,7 +390,7 @@ async function startServer() {
         workflowId: typeof body.workflowId === "string" ? body.workflowId : undefined,
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: sanitizeUntrustedMemories(body.memories),
+        memories: sanitizeUntrustedMemories(body.memories, req.trustedSessionId),
         signal: reqController.signal,
       });
       res.json(plan);
@@ -408,7 +420,7 @@ async function startServer() {
         workflowId,
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: sanitizeUntrustedMemories(body.memories),
+        memories: sanitizeUntrustedMemories(body.memories, req.trustedSessionId),
         externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
         requireWriteConfirmation: true,
         confirmedIdempotencyKeys: Array.isArray(body.confirmedIdempotencyKeys)
@@ -440,7 +452,7 @@ async function startServer() {
         dynamicTasksCount: Number(body.dynamicTasksCount) || 0,
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: sanitizeUntrustedMemories(body.memories),
+        memories: sanitizeUntrustedMemories(body.memories, req.trustedSessionId),
         signal: reqController.signal,
       });
       res.json(result);
@@ -522,7 +534,11 @@ async function startServer() {
   });
 
   // Direct Tool Test: Sandboxed JavaScript Execution (Controlled internal endpoint)
-  app.post("/api/tools/code-exec", async (req, res) => {
+  app.post("/api/tools/code-exec", async (req: RequestWithTrustedSession, res) => {
+    if (!req.trustedSessionId) {
+      res.status(403).json({ success: false, stdout: [], returnValue: "", durationMs: 0, error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+      return;
+    }
     if (isSandboxShuttingDown()) {
       res.status(503).json({
         success: false,
@@ -547,7 +563,54 @@ async function startServer() {
     }
   });
 
-  // Direct Tool Test: SSRF-Safe External API Connector
+  // Explicit approval/revocation endpoint for server-side one-time external write authorizations
+  app.post("/api/tools/external-api/authorize", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ ok: false, error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const decision = req.body?.decision;
+      if (decision !== "confirm" && decision !== "cancel") {
+        res.status(400).json({
+          ok: false,
+          error: "无效的授权决策参数，仅允许 'confirm' 或 'cancel'。",
+          code: "INVALID_DECISION",
+        });
+        return;
+      }
+      const authorizationId =
+        typeof req.body?.authorizationId === "string" ? req.body.authorizationId.trim() : "";
+      const result = decideWriteAuthorization({
+        authorizationId,
+        sessionId: req.trustedSessionId,
+        decision,
+      });
+      res.status(result.statusCode).json({
+        ok: result.ok,
+        code: result.code,
+        ...(result.error ? { error: result.error } : {}),
+        ...(result.record
+          ? {
+              authorization: {
+                id: result.record.id,
+                status: result.record.status,
+                method: result.record.method,
+                url: result.record.url,
+                workflowId: result.record.workflowId,
+                taskId: result.record.taskId,
+                idempotencyKey: result.record.idempotencyKey,
+                expiresAt: result.record.expiresAt,
+              },
+            }
+          : {}),
+      });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  // Direct Tool Test: SSRF-Safe External API Connector (write methods require one-time server grant)
   app.post("/api/tools/external-api", async (req: RequestWithTrustedSession, res) => {
     const { controller: reqController, dispose } = attachRequestAbortSignal(req, res);
     try {
@@ -556,16 +619,77 @@ async function startServer() {
       const headers =
         req.body?.headers && typeof req.body.headers === "object" ? req.body.headers : undefined;
       const body = req.body?.body;
+      const workflowId = sanitizeString(req.body?.workflowId, 64) || "direct-tool";
+      const taskId = sanitizeString(req.body?.taskId, 64) || "manual-call";
 
-      // Require explicit user confirmation for write HTTP methods (POST/PUT/PATCH/DELETE)
-      if (policy.sideEffect === "write" && req.body?.explicitWriteConfirmed !== true) {
-        res.status(403).json({
-          ok: false,
-          status: 403,
-          error: "外部写操作（POST/PUT/PATCH/DELETE）需要用户显式确认（explicitWriteConfirmed: true）。",
-          code: "WRITE_CONFIRMATION_REQUIRED",
+      let consumedIdempotencyKey: string | undefined;
+
+      if (policy.sideEffect === "write") {
+        if (!req.trustedSessionId) {
+          res.status(403).json({
+            ok: false,
+            status: 403,
+            error: "缺少可信会话身份，禁止执行外部写操作。",
+            code: "SESSION_REQUIRED",
+          });
+          return;
+        }
+        const authorizationId =
+          typeof req.body?.authorizationId === "string" ? req.body.authorizationId.trim() : "";
+
+        // Never trust client boolean `explicitWriteConfirmed=true` alone!
+        // Require a server-issued, owner-approved, one-time grant bound to session/workflow/task/url/method/bodyHash/idempotencyKey.
+        if (!authorizationId) {
+          const pendingGrant = issueWriteAuthorization({
+            sessionId: req.trustedSessionId,
+            workflowId,
+            taskId,
+            toolName: "direct_external_api",
+            method: policy.method,
+            url,
+            body,
+          });
+          res.status(403).json({
+            ok: false,
+            status: 403,
+            requiresUserConfirmation: true,
+            error: "外部写操作需要服务端一次性授权确认，不允许仅凭客户端布尔标记放行。",
+            code: "WRITE_CONFIRMATION_REQUIRED",
+            authorization: {
+              id: pendingGrant.id,
+              status: pendingGrant.status,
+              method: pendingGrant.method,
+              url: pendingGrant.url,
+              workflowId: pendingGrant.workflowId,
+              taskId: pendingGrant.taskId,
+              idempotencyKey: pendingGrant.idempotencyKey,
+              expiresAt: pendingGrant.expiresAt,
+            },
+          });
+          return;
+        }
+
+        const consumed = consumeWriteAuthorization({
+          authorizationId,
+          sessionId: req.trustedSessionId,
+          workflowId,
+          taskId,
+          toolName: "direct_external_api",
+          method: policy.method,
+          url,
+          body,
         });
-        return;
+        if (!consumed.ok) {
+          res.status(consumed.statusCode).json({
+            ok: false,
+            status: consumed.statusCode,
+            requiresUserConfirmation: consumed.statusCode === 403,
+            error: consumed.error,
+            code: consumed.code,
+          });
+          return;
+        }
+        consumedIdempotencyKey = consumed.idempotencyKey;
       }
 
       const result = await callExternalApi(
@@ -580,11 +704,13 @@ async function startServer() {
             ? {
                 idempotencyContext: {
                   sessionId: req.trustedSessionId || "default-session",
-                  workflowId: sanitizeString(req.body?.workflowId, 64) || "direct-tool",
-                  taskId: sanitizeString(req.body?.taskId, 64) || "manual-call",
+                  workflowId,
+                  taskId,
                   toolName: "direct_external_api",
                   args: { url, method: policy.method, body: body ?? null },
-                  userConfirmedUncertainRetry: Boolean(req.body?.userConfirmedUncertainRetry),
+                  userConfirmedUncertainRetry: Boolean(
+                    consumedIdempotencyKey && req.body?.userConfirmedUncertainRetry === true
+                  ),
                 },
               }
             : {}),
@@ -688,7 +814,7 @@ async function startServer() {
         return;
       }
       res.setHeader("Cache-Control", "no-store");
-      const { items, verifiedItems } = listStoredMemories();
+      const { items, verifiedItems } = listStoredMemoriesForOwner(req.trustedSessionId);
       res.json({ ok: true, items, verifiedCount: verifiedItems.length });
     } catch (error) {
       handleServerError(res, error);
@@ -701,8 +827,76 @@ async function startServer() {
         res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
         return;
       }
-      const result = saveStoredMemories(req.body?.items);
+      const result = saveStoredMemoriesForOwner(req.body?.items, req.trustedSessionId);
       res.json({ ok: true, items: result.items, verifiedCount: result.verifiedCount });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  // Explicit user authorization endpoint (cannot be forged via bulk JSON import or /save)
+  app.post("/api/storage/memories/authorize", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      if (typeof req.body?.authorized !== "boolean") {
+        res.status(400).json({ error: "缺少合法的 authorized 布尔参数。", code: "BAD_REQUEST" });
+        return;
+      }
+      const updated = authorizeStoredMemoryForOwner(
+        String(req.body?.id ?? ""),
+        req.body.authorized,
+        req.trustedSessionId
+      );
+      if (!updated) {
+        res.status(404).json({ error: "未找到当前会话下的记忆条目。", code: "NOT_FOUND" });
+        return;
+      }
+      res.json({ ok: true, item: updated });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  // Trusted server-side verification endpoint (requires ADMIN_CONFIRM_TOKEN + http/https evidenceRef)
+  app.post("/api/storage/memories/verify", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      if (!hasValidAdminConfirmToken(req)) {
+        res.status(403).json({
+          error: "记忆 verified 状态仅允许受信任的服务端核验流程写入。",
+          code: "SERVER_VERIFICATION_REQUIRED",
+        });
+        return;
+      }
+      const updated = verifyStoredMemoryByServer(
+        String(req.body?.id ?? ""),
+        req.trustedSessionId,
+        String(req.body?.evidenceRef ?? "")
+      );
+      if (!updated) {
+        res.status(404).json({ error: "未找到当前会话下的记忆条目。", code: "NOT_FOUND" });
+        return;
+      }
+      res.json({ ok: true, item: updated });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.post("/api/storage/memories/delete", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const deleted = deleteStoredMemoryForOwner(String(req.body?.id ?? ""), req.trustedSessionId);
+      res.json({ ok: true, deleted });
     } catch (error) {
       handleServerError(res, error);
     }
@@ -715,7 +909,7 @@ async function startServer() {
         return;
       }
       res.setHeader("Cache-Control", "no-store");
-      const tools = listStoredExternalTools();
+      const tools = listStoredExternalToolsForOwner(req.trustedSessionId);
       res.json({ ok: true, tools });
     } catch (error) {
       handleServerError(res, error);
@@ -728,8 +922,24 @@ async function startServer() {
         res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
         return;
       }
-      const tools = saveStoredExternalTools(req.body?.tools);
+      const tools = saveStoredExternalToolsForOwner(req.body?.tools, req.trustedSessionId);
       res.json({ ok: true, tools });
+    } catch (error) {
+      handleServerError(res, error);
+    }
+  });
+
+  app.post("/api/storage/external-tools/delete", (req: RequestWithTrustedSession, res) => {
+    try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
+      const deleted = deleteStoredExternalToolForOwner(
+        String(req.body?.id ?? ""),
+        req.trustedSessionId
+      );
+      res.json({ ok: true, deleted });
     } catch (error) {
       handleServerError(res, error);
     }
@@ -745,16 +955,20 @@ async function startServer() {
       res.setHeader("Cache-Control", "no-store");
       const host = getHostHealthMetrics();
       const sessionId = req.trustedSessionId;
-      const canViewScheduler = isLoopbackRemote(req) || hasValidAdminConfirmToken(req);
+      const isAdminToken = hasValidAdminConfirmToken(req);
+      const canViewScheduler = isLoopbackRemote(req) || isAdminToken;
       res.json({
         ok: true,
+        authModel: "anonymous_hmac_session",
+        authLevel: isAdminToken ? "admin_token" : "anonymous_session",
+        isAuthenticatedUser: false,
         uptimeSeconds: host.uptimeSeconds,
         memoryRssMb: host.processRssMb,
         host,
         whatsappConnected: isWhatsAppConnected(),
         quota: getUsageSnapshot(),
-        schedulesCount: getSchedulerCount(),
-        schedules: listScheduledTasks(),
+        schedulesCount: getSchedulerCountForOwner(sessionId),
+        schedules: listScheduledTasksForOwner(sessionId),
         skills: listSkillPlaybooks(),
         lessonsCount: listLessons().length,
         backupsCount: listBackups().length,

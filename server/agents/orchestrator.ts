@@ -23,9 +23,9 @@ import {
 } from "../tools/workspaceFiles.ts";
 import { readWebpageArticle } from "../tools/webReader.ts";
 import {
-  createScheduledTask,
-  listScheduledTasks,
-  deleteScheduledTask,
+  createScheduledTaskForOwner,
+  listScheduledTasksForOwner,
+  deleteScheduledTaskForOwner,
 } from "../tools/scheduler.ts";
 import {
   saveSkillPlaybook,
@@ -966,36 +966,53 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
           resultPayload = { ok: false, error: `权限越权拦截：当前 Agent [${agent.name}] 无权创建定时任务。` };
           trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: "定时任务权限拦截", status: "error", durationMs: Date.now() - t0, detail: "未授权定时任务创建已拦截。", timestamp: nowIso() });
         } else {
-          try {
-            const task = createScheduledTask({
-              name: String(args.name ?? ""),
-              prompt: String(args.prompt ?? ""),
-              intervalMinutes: typeof args.intervalMinutes === "number" ? args.intervalMinutes : undefined,
-              dailyTime: typeof args.dailyTime === "string" ? args.dailyTime : undefined,
-            });
-            resultPayload = { ok: true, task };
-            trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: `已创建定时任务：${task.name}`, status: "ok", durationMs: Date.now() - t0, detail: `ID: ${task.id} · 下次执行: ${task.nextRunAt}`, timestamp: nowIso() });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            resultPayload = { ok: false, error: msg };
-            trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: "创建定时任务失败", status: "error", durationMs: Date.now() - t0, detail: msg, timestamp: nowIso() });
+          const ownerSessionId = req.executionContext?.sessionId?.trim() || "";
+          if (!ownerSessionId) {
+            resultPayload = { ok: false, error: "缺少可信会话身份（sessionId），禁止创建无归属定时任务。" };
+            trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: "定时任务归属校验失败", status: "error", durationMs: Date.now() - t0, detail: "缺少 ownerSessionId", timestamp: nowIso() });
+          } else {
+            try {
+              const task = createScheduledTaskForOwner({
+                ownerSessionId,
+                name: String(args.name ?? ""),
+                prompt: String(args.prompt ?? ""),
+                intervalMinutes: typeof args.intervalMinutes === "number" ? args.intervalMinutes : undefined,
+                dailyTime: typeof args.dailyTime === "string" ? args.dailyTime : undefined,
+              });
+              resultPayload = { ok: true, task };
+              trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: `已创建定时任务：${task.name}`, status: "ok", durationMs: Date.now() - t0, detail: `ID: ${task.id} · 下次执行: ${task.nextRunAt}`, timestamp: nowIso() });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              resultPayload = { ok: false, error: msg };
+              trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: "创建定时任务失败", status: "error", durationMs: Date.now() - t0, detail: msg, timestamp: nowIso() });
+            }
           }
         }
       } else if (fnName === "list_scheduled_tasks") {
         if (!enableScheduler) {
           resultPayload = { ok: false, error: `权限越权拦截：当前 Agent [${agent.name}] 无权查看定时任务。` };
         } else {
-          const tasks = listScheduledTasks();
-          resultPayload = { ok: true, count: tasks.length, tasks };
-          trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: `已查询定时任务（${tasks.length} 项）`, status: "ok", durationMs: Date.now() - t0, detail: tasks.map((t) => t.name).join("、").slice(0, 300), timestamp: nowIso() });
+          const ownerSessionId = req.executionContext?.sessionId?.trim() || "";
+          if (!ownerSessionId) {
+            resultPayload = { ok: false, error: "缺少可信会话身份（sessionId），禁止查看定时任务。" };
+          } else {
+            const tasks = listScheduledTasksForOwner(ownerSessionId);
+            resultPayload = { ok: true, count: tasks.length, tasks };
+            trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: `已查询定时任务（${tasks.length} 项）`, status: "ok", durationMs: Date.now() - t0, detail: tasks.map((t) => t.name).join("、").slice(0, 300), timestamp: nowIso() });
+          }
         }
       } else if (fnName === "delete_scheduled_task") {
         if (!enableScheduler) {
           resultPayload = { ok: false, error: `权限越权拦截：当前 Agent [${agent.name}] 无权删除定时任务。` };
         } else {
-          const deleted = deleteScheduledTask(String(args.taskId ?? ""));
-          resultPayload = { ok: deleted, taskId: String(args.taskId ?? ""), message: deleted ? "已删除定时任务。" : "未找到指定任务 ID。" };
-          trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: deleted ? "已删除定时任务" : "定时任务不存在", status: deleted ? "ok" : "error", durationMs: Date.now() - t0, detail: String(args.taskId ?? ""), timestamp: nowIso() });
+          const ownerSessionId = req.executionContext?.sessionId?.trim() || "";
+          if (!ownerSessionId) {
+            resultPayload = { ok: false, error: "缺少可信会话身份（sessionId），禁止删除定时任务。" };
+          } else {
+            const deleted = deleteScheduledTaskForOwner(String(args.taskId ?? ""), ownerSessionId);
+            resultPayload = { ok: deleted, taskId: String(args.taskId ?? ""), message: deleted ? "已删除定时任务。" : "未找到当前会话下的指定任务 ID。" };
+            trace.push({ id: `tr-${trace.length + 1}`, kind: "tool_result", label: deleted ? "已删除定时任务" : "定时任务不存在", status: deleted ? "ok" : "error", durationMs: Date.now() - t0, detail: String(args.taskId ?? ""), timestamp: nowIso() });
+          }
         }
       } else if (fnName === "save_skill_playbook") {
         if (!enableEvolution) {

@@ -33,8 +33,8 @@ import {
 import { getHostHealthMetrics, writeAppLog } from "./logger.ts";
 import {
   getLocalDataRoot,
-  listStoredExternalTools,
-  listStoredMemories,
+  listStoredExternalToolsForOwner,
+  listStoredMemoriesForOwner,
   loadWhatsAppState,
   saveWhatsAppState,
 } from "./storage/localStore.ts";
@@ -47,15 +47,22 @@ import {
 } from "./tools/confirmationLock.ts";
 import { formatQuotaSummary } from "./tools/usageQuota.ts";
 import {
-  deleteScheduledTask,
-  getSchedulerCount,
-  listScheduledTasks,
+  deleteScheduledTaskForOwner,
+  getSchedulerCountForOwner,
+  listScheduledTasksForOwner,
 } from "./tools/scheduler.ts";
 import { saveBinaryToWorkspace } from "./tools/workspaceFiles.ts";
 import { formatSkillsSummary } from "./evolution.ts";
 import { createColdBackup, formatBackupStatusReply } from "./backupManager.ts";
 import { reportSecurityEvent } from "./securityAlert.ts";
 import { shouldReplyWithVoice, synthesizeVoiceReply } from "./tts.ts";
+
+export function getWhatsAppOwnerSessionId(): string {
+  const configured = process.env.WHATSAPP_OWNER_SESSION_ID?.trim();
+  return configured && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(configured)
+    ? configured
+    : "whatsapp-owner";
+}
 
 /** Invisible zero-width marker prepended to every outgoing bot message to prevent echo loops. */
 export const WHATSAPP_BOT_MARKER = "\u200B\u200C\u200B";
@@ -138,7 +145,7 @@ export function buildBootGreetingMessage(now: Date = new Date()): string {
   return [
     `${icon} 灵犀已上线报平安`,
     `- 主力模型：${currentModelId}`,
-    `- 活跃定时任务：${getSchedulerCount()} 项`,
+    `- 活跃定时任务：${getSchedulerCountForOwner(getWhatsAppOwnerSessionId())} 项`,
     `- 系统状态：正常运行（可用内存 ${host.hostFreeMemMb} MB / ${host.hostTotalMemMb} MB）`,
     "- 防御状态：CSRF / SSRF / 安全哨兵已就绪。",
   ].join("\n");
@@ -318,7 +325,7 @@ export function parseModelCommand(text: string): { isCommand: boolean; requested
 }
 
 export function formatSchedulesSummary(): string {
-  const tasks = listScheduledTasks();
+  const tasks = listScheduledTasksForOwner(getWhatsAppOwnerSessionId());
   if (tasks.length === 0) {
     return "📅 当前没有已创建的定时巡检任务。";
   }
@@ -350,7 +357,7 @@ export function handleSchedulesCommand(text: string): { handled: boolean; reply:
   const delMatch = trimmed.match(/^\/schedules\s+(?:del|delete|rm)\s+([a-zA-Z0-9_-]+)$/i);
   if (delMatch) {
     const taskId = delMatch[1];
-    const deleted = deleteScheduledTask(taskId);
+    const deleted = deleteScheduledTaskForOwner(taskId, getWhatsAppOwnerSessionId());
     return {
       handled: true,
       reply: deleted
@@ -500,7 +507,8 @@ export function isAuthorizedOwnerMessage(input: AuthorizationCheckInput): boolea
 function buildStatusReply(chatKey: string): string {
   const ollama = getOllamaEnvConfig();
   const oa = getOpenAiCompatEnvConfig();
-  const { items, verifiedItems } = listStoredMemories();
+  const ownerSessionId = getWhatsAppOwnerSessionId();
+  const { items, verifiedItems } = listStoredMemoriesForOwner(ownerSessionId);
   const historyLen = chatHistories.get(chatKey)?.length ?? 0;
 
   return [
@@ -510,7 +518,7 @@ function buildStatusReply(chatKey: string): string {
     `- OpenAI 兼容接口：${oa.configured ? `已配置 (${oa.defaultModel})` : "未配置"}`,
     `- 本地 Ollama：${ollama.enabled ? `已启用 (${ollama.defaultModel})` : "已禁用"}`,
     `- 自动降级顺序：${DEFAULT_FALLBACK_ORDER.join(" → ")}`,
-    `- 共享外部工具：${listStoredExternalTools().length} 个`,
+    `- 专属外部工具：${listStoredExternalToolsForOwner(ownerSessionId).length} 个`,
     `- 已核验长期记忆：${verifiedItems.length} 条（总计 ${items.length} 条）`,
     `- 当前会话轮数：${Math.floor(historyLen / 2)} 轮`,
     "",
@@ -537,7 +545,7 @@ function buildHealthReply(): string {
     diskLine,
     `- 活跃模型池：Gemini(${isGeminiConfigured() ? "✓" : "×"}) / OpenAI兼容(${oa.configured ? "✓" : "×"}) / Ollama(${ollama.enabled ? "✓" : "×"})`,
     `- 当前主模型：${currentModelId}`,
-    `- 定时巡检任务：${getSchedulerCount()} 项启用中`,
+    `- 定时巡检任务：${getSchedulerCountForOwner(getWhatsAppOwnerSessionId())} 项启用中`,
     `- WhatsApp 连接：${socketOpen ? "在线" : "重连中/离线"}`,
   ].join("\n");
 }
@@ -930,9 +938,10 @@ async function handleIncomingMessage(sock: WASocket, msg: WAMessage): Promise<vo
 
   try {
     const history = chatHistories.get(chatKey) ?? [];
-    const { verifiedItems } = listStoredMemories();
+    const ownerSessionId = getWhatsAppOwnerSessionId();
+    const { verifiedItems } = listStoredMemoriesForOwner(ownerSessionId);
     const verifiedAuthorizedMemories = verifiedItems.filter((m) => m.authorized);
-    const sharedExternalTools = listStoredExternalTools();
+    const sharedExternalTools = listStoredExternalToolsForOwner(ownerSessionId);
 
     const result = await runOrchestrator({
       prompt: effectivePrompt.slice(0, 8000),

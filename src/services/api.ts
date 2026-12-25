@@ -165,11 +165,19 @@ export async function invokeExternalApiTool(params: {
   body?: unknown;
   workflowId?: string;
   taskId?: string;
+  authorizationId?: string;
   userConfirmedUncertainRetry?: boolean;
   signal?: AbortSignal;
 }): Promise<ExternalApiResult> {
   const { signal, ...payload } = params;
   return postJson<ExternalApiResult>("/api/tools/external-api", payload, signal);
+}
+
+export async function authorizeExternalWrite(params: {
+  authorizationId: string;
+  decision: "confirm" | "cancel";
+}): Promise<{ ok: boolean; code: string; authorization?: { id: string; status: string } }> {
+  return postJson("/api/tools/external-api/authorize", params);
 }
 
 export async function decomposeCollaborativeGoal(params: {
@@ -318,6 +326,17 @@ export async function saveMemoriesToDisk(items: MemoryItem[]): Promise<MemoryIte
     { items }
   );
   return Array.isArray(data.items) ? data.items : items;
+}
+
+export async function authorizeMemoryOnDisk(
+  id: string,
+  authorized: boolean
+): Promise<MemoryItem | null> {
+  const data = await postJson<{ ok: boolean; item?: MemoryItem }>(
+    "/api/storage/memories/authorize",
+    { id, authorized }
+  );
+  return data.item ?? null;
 }
 
 export async function fetchStoredExternalTools(): Promise<ExternalToolConfig[]> {

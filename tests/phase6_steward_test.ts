@@ -338,6 +338,7 @@ async function main() {
       // Lower threshold reached in test 5 -> should skip
       const duePast = new Date(Date.now() - 10 * 60 * 1000);
       const t1 = createScheduledTask({
+        ownerSessionId: "whatsapp-owner",
         name: "巡检任务A",
         prompt: "检查状态",
         intervalMinutes: 5,
@@ -363,6 +364,7 @@ async function main() {
       // Now raise threshold and run a fresh due task
       process.env.DAILY_QUOTA_THRESHOLD = "200";
       const t2 = createScheduledTask({
+        ownerSessionId: "whatsapp-owner",
         name: "巡检任务B",
         prompt: "汇报系统状态",
         intervalMinutes: 5,
@@ -374,8 +376,8 @@ async function main() {
       assert.ok(pushedText.includes("巡检任务B"));
       assert.ok(pushedText.includes("一切正常运行中"));
 
-      assert.equal(deleteScheduledTask(t1.id), true);
-      assert.equal(deleteScheduledTask(t2.id), true);
+      assert.equal(deleteScheduledTask(t1.id, "whatsapp-owner"), true);
+      assert.equal(deleteScheduledTask(t2.id, "whatsapp-owner"), true);
       assert.equal(listScheduledTasks().length, 0);
     });
 
