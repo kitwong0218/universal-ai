@@ -32,15 +32,16 @@ import { resolveExternalToolPolicy } from "./server/tools/definitions.ts";
 import { sanitizeString } from "./server/security.ts";
 import {
   LocalStorageSecurityError,
-  deleteStoredSession,
-  getStoredSession,
+  deleteStoredSessionForOwner,
+  getStoredSessionForOwner,
   listStoredExternalTools,
   listStoredMemories,
-  listStoredSessions,
-  renameStoredSession,
+  listStoredSessionsForOwner,
+  renameStoredSessionForOwner,
+  sanitizeUntrustedMemories,
   saveStoredExternalTools,
   saveStoredMemories,
-  saveStoredSession,
+  saveStoredSessionForOwner,
 } from "./server/storage/localStore.ts";
 import { cleanupOldLogs, getHostHealthMetrics, writeAppLog } from "./server/logger.ts";
 import { cleanupOldInboxFiles } from "./server/tools/workspaceFiles.ts";
@@ -187,9 +188,73 @@ async function startServer() {
 
   const app = express();
   app.set("trust proxy", resolveTrustProxyConfig());
+
+  // Security headers (intentionally omit X-Frame-Options for AI Studio iframe preview compatibility)
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "same-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+    if (req.path.startsWith("/api")) {
+      res.setHeader("Cache-Control", "no-store");
+    }
+    next();
+  });
+
+  // Lightweight in-memory sliding-window rate limiter for /api/* (protects against abuse/DoS)
+  const rateBuckets = new Map<string, number[]>();
+  const RATE_WINDOW_MS = 60_000;
+  const createRateLimiter = (maxRequests: number, scope: string) => {
+    return (req: RequestWithTrustedSession, res: express.Response, next: express.NextFunction) => {
+      const now = Date.now();
+      const actor = req.trustedSessionId || req.ip || req.socket.remoteAddress || "anon";
+      const key = `${scope}:${actor}`;
+      const existing = rateBuckets.get(key) ?? [];
+      const recent = existing.filter((ts) => now - ts < RATE_WINDOW_MS);
+      if (recent.length >= maxRequests) {
+        res.status(429).json({
+          error: "请求过于频繁，请稍后再试。",
+          code: "RATE_LIMITED",
+        });
+        return;
+      }
+      recent.push(now);
+      rateBuckets.set(key, recent);
+      if (rateBuckets.size > 2000) {
+        for (const [k, list] of rateBuckets.entries()) {
+          if (list.length === 0 || now - list[list.length - 1] >= RATE_WINDOW_MS) {
+            rateBuckets.delete(k);
+          }
+        }
+      }
+      next();
+    };
+  };
+
+  const isLoopbackRemote = (req: express.Request): boolean => {
+    const addr = req.socket.remoteAddress || "";
+    return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  };
+
+  const hasValidAdminConfirmToken = (req: express.Request): boolean => {
+    const expected = process.env.ADMIN_CONFIRM_TOKEN?.trim();
+    if (!expected) return false;
+    const providedRaw = req.headers["x-admin-confirm-token"];
+    const provided = typeof providedRaw === "string" ? providedRaw.trim() : "";
+    if (!provided || provided.length !== expected.length) return false;
+    try {
+      return crypto.timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(expected, "utf8"));
+    } catch {
+      return false;
+    }
+  };
+
   app.use(express.json({ limit: "1mb" }));
   app.use("/api", apiCsrfAndCorsMiddleware);
   app.use("/api", sessionMiddleware);
+  app.use("/api", createRateLimiter(180, "api"));
+  app.use("/api/tools/code-exec", createRateLimiter(30, "code-exec"));
+  app.use("/api/tools/external-api", createRateLimiter(45, "external-api"));
 
   // Health & platform status (never leaks secrets)
   app.get("/api/health", (_req, res) => {
@@ -230,7 +295,7 @@ async function startServer() {
         model: body.model,
         fallbackConfig: body.fallbackConfig,
         history: Array.isArray(body.history) ? body.history : [],
-        memories: Array.isArray(body.memories) ? body.memories : [],
+        memories: sanitizeUntrustedMemories(body.memories),
         externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
         toolToggles: body.toolToggles,
         signal: reqController.signal,
@@ -238,6 +303,7 @@ async function startServer() {
           sessionId: req.trustedSessionId,
           workflowId: sanitizeString(body.workflowId, 64) || "chat",
           taskId: sanitizeString(body.taskId, 64) || "chat-turn",
+          requireWriteConfirmation: true,
           confirmedIdempotencyKeys: Array.isArray(body.confirmedIdempotencyKeys)
             ? body.confirmedIdempotencyKeys.map(String)
             : undefined,
@@ -260,7 +326,7 @@ async function startServer() {
         goal: String(body.goal ?? ""),
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: Array.isArray(body.memories) ? body.memories : [],
+        memories: sanitizeUntrustedMemories(body.memories),
         signal: reqController.signal,
       });
       res.json(plan);
@@ -288,8 +354,9 @@ async function startServer() {
         planId: sanitizeString(body.planId, 64) || "planner",
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: Array.isArray(body.memories) ? body.memories : [],
+        memories: sanitizeUntrustedMemories(body.memories),
         externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
+        requireWriteConfirmation: true,
         signal: reqController.signal,
       });
       res.json(result);
@@ -311,7 +378,7 @@ async function startServer() {
         workflowId: typeof body.workflowId === "string" ? body.workflowId : undefined,
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: Array.isArray(body.memories) ? body.memories : [],
+        memories: sanitizeUntrustedMemories(body.memories),
         signal: reqController.signal,
       });
       res.json(plan);
@@ -341,8 +408,9 @@ async function startServer() {
         workflowId,
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: Array.isArray(body.memories) ? body.memories : [],
+        memories: sanitizeUntrustedMemories(body.memories),
         externalTools: Array.isArray(body.externalTools) ? body.externalTools : [],
+        requireWriteConfirmation: true,
         confirmedIdempotencyKeys: Array.isArray(body.confirmedIdempotencyKeys)
           ? body.confirmedIdempotencyKeys.map(String)
           : undefined,
@@ -372,7 +440,7 @@ async function startServer() {
         dynamicTasksCount: Number(body.dynamicTasksCount) || 0,
         model: body.model,
         fallbackConfig: body.fallbackConfig,
-        memories: Array.isArray(body.memories) ? body.memories : [],
+        memories: sanitizeUntrustedMemories(body.memories),
         signal: reqController.signal,
       });
       res.json(result);
@@ -489,6 +557,17 @@ async function startServer() {
         req.body?.headers && typeof req.body.headers === "object" ? req.body.headers : undefined;
       const body = req.body?.body;
 
+      // Require explicit user confirmation for write HTTP methods (POST/PUT/PATCH/DELETE)
+      if (policy.sideEffect === "write" && req.body?.explicitWriteConfirmed !== true) {
+        res.status(403).json({
+          ok: false,
+          status: 403,
+          error: "外部写操作（POST/PUT/PATCH/DELETE）需要用户显式确认（explicitWriteConfirmed: true）。",
+          code: "WRITE_CONFIRMATION_REQUIRED",
+        });
+        return;
+      }
+
       const result = await callExternalApi(
         {
           url,
@@ -522,7 +601,7 @@ async function startServer() {
     }
   });
 
-  // Local Disk JSON Storage (protected by existing apiCsrfAndCorsMiddleware & uai_sid sessionMiddleware)
+  // Local Disk JSON Storage (protected by existing apiCsrfAndCorsMiddleware, uai_sid sessionMiddleware & owner isolation)
   app.get("/api/storage/sessions", (req: RequestWithTrustedSession, res) => {
     try {
       if (!req.trustedSessionId) {
@@ -530,7 +609,7 @@ async function startServer() {
         return;
       }
       res.setHeader("Cache-Control", "no-store");
-      const sessions = listStoredSessions();
+      const sessions = listStoredSessionsForOwner(req.trustedSessionId);
       res.json({ ok: true, sessions });
     } catch (error) {
       handleServerError(res, error);
@@ -544,7 +623,7 @@ async function startServer() {
         return;
       }
       res.setHeader("Cache-Control", "no-store");
-      const session = getStoredSession(String(req.params.id ?? ""));
+      const session = getStoredSessionForOwner(String(req.params.id ?? ""), req.trustedSessionId);
       if (!session) {
         res.status(404).json({ error: "未找到对应的本地历史会话。", code: "NOT_FOUND" });
         return;
@@ -561,7 +640,7 @@ async function startServer() {
         res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
         return;
       }
-      const saved = saveStoredSession(req.body?.session);
+      const saved = saveStoredSessionForOwner(req.body?.session, req.trustedSessionId);
       res.json({ ok: true, session: saved });
     } catch (error) {
       handleServerError(res, error);
@@ -574,7 +653,11 @@ async function startServer() {
         res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
         return;
       }
-      const updated = renameStoredSession(String(req.body?.id ?? ""), req.body?.title);
+      const updated = renameStoredSessionForOwner(
+        String(req.body?.id ?? ""),
+        req.body?.title,
+        req.trustedSessionId
+      );
       if (!updated) {
         res.status(404).json({ error: "未找到对应的本地历史会话。", code: "NOT_FOUND" });
         return;
@@ -591,7 +674,7 @@ async function startServer() {
         res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
         return;
       }
-      const deleted = deleteStoredSession(String(req.body?.id ?? ""));
+      const deleted = deleteStoredSessionForOwner(String(req.body?.id ?? ""), req.trustedSessionId);
       res.json({ ok: true, deleted });
     } catch (error) {
       handleServerError(res, error);
@@ -655,9 +738,14 @@ async function startServer() {
   // Steward runtime status: quota, scheduler, skills, host metrics, pending confirmations (protected by CSRF + session)
   app.get("/api/assistant/status", (req: RequestWithTrustedSession, res) => {
     try {
+      if (!req.trustedSessionId) {
+        res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
+        return;
+      }
       res.setHeader("Cache-Control", "no-store");
       const host = getHostHealthMetrics();
-      const sessionId = req.trustedSessionId || "default-session";
+      const sessionId = req.trustedSessionId;
+      const canViewScheduler = isLoopbackRemote(req) || hasValidAdminConfirmToken(req);
       res.json({
         ok: true,
         uptimeSeconds: host.uptimeSeconds,
@@ -672,28 +760,40 @@ async function startServer() {
         backupsCount: listBackups().length,
         latestBackup: listBackups()[0] ?? null,
         pendingConfirmations: listPendingConfirmations(sessionId),
-        schedulerPendingCount: listPendingConfirmations("scheduler").length,
+        schedulerPendingCount: canViewScheduler ? listPendingConfirmations("scheduler").length : 0,
       });
     } catch (error) {
       handleServerError(res, error);
     }
   });
 
-  // High-risk action secondary confirmation endpoint (protected by CSRF + session)
+  // High-risk action secondary confirmation endpoint (protected by CSRF + session + strict decision check)
   app.post("/api/assistant/confirm", async (req: RequestWithTrustedSession, res) => {
     try {
       if (!req.trustedSessionId) {
         res.status(403).json({ error: "缺少可信会话身份。", code: "SESSION_REQUIRED" });
         return;
       }
-      const decision = req.body?.decision === "cancel" ? "cancel" : "confirm";
+      const rawDecision = req.body?.decision;
+      if (rawDecision !== "confirm" && rawDecision !== "cancel") {
+        res.status(400).json({
+          ok: false,
+          error: "无效的确认决策参数，仅允许 'confirm' 或 'cancel'。",
+          code: "INVALID_DECISION",
+        });
+        return;
+      }
       const confirmationId =
-        typeof req.body?.confirmationId === "string" ? req.body.confirmationId : undefined;
+        typeof req.body?.confirmationId === "string" ? req.body.confirmationId.trim() : undefined;
+      const allowSchedulerCrossSession =
+        Boolean(confirmationId) && (isLoopbackRemote(req) || hasValidAdminConfirmToken(req));
       const result = await resolvePendingConfirmation({
         sessionId: req.trustedSessionId,
-        decision,
+        decision: rawDecision,
         confirmationId,
-        allowedSessionIds: confirmationId ? [req.trustedSessionId, "scheduler"] : undefined,
+        allowedSessionIds: allowSchedulerCrossSession
+          ? [req.trustedSessionId, "scheduler"]
+          : [req.trustedSessionId],
         executor: executeConfirmedStewardAction,
       });
       res.json({ ok: result.handled, ...result });

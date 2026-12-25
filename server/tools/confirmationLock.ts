@@ -14,8 +14,25 @@ export interface PendingConfirmation {
   actionType: RiskyActionType;
   summary: string;
   payload: Record<string, unknown>;
+  status?: "pending" | "executing";
   createdAt: number;
   expiresAt: number;
+}
+
+const VALID_ACTION_TYPES = new Set<RiskyActionType>([
+  "workspace_overwrite",
+  "workspace_delete",
+  "external_api_write",
+  "desktop_gui_action",
+]);
+
+function stripDangerousKeys(obj: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = Object.create(null);
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    clean[k] = v;
+  }
+  return { ...clean };
 }
 
 export type ConfirmationDecision = "confirm" | "cancel" | "none";
@@ -69,6 +86,7 @@ function ensureLoaded(now: number = Date.now()): void {
         typeof item.id === "string" &&
         typeof item.sessionId === "string" &&
         typeof item.actionType === "string" &&
+        VALID_ACTION_TYPES.has(item.actionType as RiskyActionType) &&
         typeof item.summary === "string" &&
         typeof item.expiresAt === "number" &&
         item.expiresAt > now
@@ -78,11 +96,12 @@ function ensureLoaded(now: number = Date.now()): void {
           id: item.id,
           sessionId: item.sessionId,
           actionType: item.actionType as RiskyActionType,
-          summary: item.summary,
+          summary: item.summary.slice(0, 400),
           payload:
             item.payload && typeof item.payload === "object" && !Array.isArray(item.payload)
-              ? (item.payload as Record<string, unknown>)
+              ? stripDangerousKeys(item.payload as Record<string, unknown>)
               : {},
+          status: "pending",
           createdAt: typeof item.createdAt === "number" ? item.createdAt : now,
           expiresAt: item.expiresAt,
         });
@@ -215,7 +234,8 @@ export function enqueuePendingConfirmation(params: {
     sessionId: params.sessionId,
     actionType: params.actionType,
     summary: params.summary.slice(0, 400),
-    payload: params.payload,
+    payload: stripDangerousKeys(params.payload),
+    status: "pending",
     createdAt: now,
     expiresAt: now + ttlMs,
   };

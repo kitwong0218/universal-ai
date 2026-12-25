@@ -46,6 +46,61 @@ export function isSandboxShuttingDown(): boolean {
   return shuttingDown;
 }
 
+const FORBIDDEN_SANDBOX_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  { re: /\bimport\s*\(/, label: "动态 import()" },
+  { re: /\bimport\s*\.\s*meta\b/, label: "import.meta" },
+  { re: /\bnode\s*:\s*[a-z_][a-z0-9_]*/i, label: "Node 内置模块协议 (node:*)" },
+  { re: /\brequire\s*\(/, label: "CommonJS require()" },
+  { re: /\bchild_process\b/, label: "child_process" },
+  { re: /\bworker_threads\b/, label: "worker_threads" },
+  { re: /\bWebAssembly\b/, label: "WebAssembly" },
+  { re: /\bconstructor\s*\.\s*constructor\b/, label: "构造器逃逸链 (constructor.constructor)" },
+];
+
+export function validateSandboxCode(code: string): string | null {
+  for (const rule of FORBIDDEN_SANDBOX_PATTERNS) {
+    if (rule.re.test(code)) return rule.label;
+  }
+  return null;
+}
+
+let cachedPermissionFlag: string | null | undefined;
+
+export function detectNodePermissionFlag(): string | null {
+  if (cachedPermissionFlag !== undefined) return cachedPermissionFlag;
+  const candidates = ["--permission", "--experimental-permission"];
+  for (const flag of candidates) {
+    try {
+      const probe = spawnSync(process.execPath, [flag, "-e", ""], {
+        env: Object.create(null),
+        timeout: 2000,
+        stdio: "ignore",
+      });
+      if (probe.status === 0) {
+        cachedPermissionFlag = flag;
+        return flag;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  cachedPermissionFlag = null;
+  return null;
+}
+
+export function buildSandboxNodeArgs(scriptPath: string): string[] {
+  const permFlag = detectNodePermissionFlag();
+  if (permFlag) {
+    return [
+      permFlag,
+      `--allow-fs-read=${scriptPath}`,
+      "--max-old-space-size=128",
+      scriptPath,
+    ];
+  }
+  return ["--max-old-space-size=128", scriptPath];
+}
+
 function removeTempDirSyncSafe(tempDir: string): void {
   if (!tempDir) return;
   try {
@@ -298,6 +353,17 @@ export async function executeInSandbox(
     };
   }
 
+  const forbiddenPattern = validateSandboxCode(code);
+  if (forbiddenPattern) {
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: 0,
+      error: `沙箱安全拦截：禁止在沙箱代码中使用 ${forbiddenPattern}。`,
+    };
+  }
+
   // Create temporary directory with restrictive permissions (0o700)
   let tempDir = "";
   try {
@@ -356,6 +422,7 @@ globalThis.module = undefined;
 globalThis.exports = undefined;
 globalThis.Buffer = undefined;
 globalThis.fetch = undefined;
+globalThis.WebAssembly = undefined;
 globalThis.setTimeout = undefined;
 globalThis.setInterval = undefined;
 globalThis.setImmediate = undefined;
@@ -365,9 +432,27 @@ globalThis.clearImmediate = undefined;
 globalThis.queueMicrotask = undefined;
 globalThis.global = undefined;
 globalThis.globalThis.globalThis = globalThis;
-globalThis.Function = function(...args) {
-  throw new Error("Dynamic code generation via new Function() is disabled in sandbox.");
+const __blockedFn = function(...args) {
+  throw new Error("Dynamic code generation via Function constructor is disabled in sandbox.");
 };
+globalThis.Function = __blockedFn;
+try {
+  const __asyncFnProto = Object.getPrototypeOf(async function() {});
+  if (__asyncFnProto && __asyncFnProto.constructor) {
+    Object.defineProperty(__asyncFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
+  }
+  const __genFnProto = Object.getPrototypeOf(function*() {});
+  if (__genFnProto && __genFnProto.constructor) {
+    Object.defineProperty(__genFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
+  }
+  const __asyncGenFnProto = Object.getPrototypeOf(async function*() {});
+  if (__asyncGenFnProto && __asyncGenFnProto.constructor) {
+    Object.defineProperty(__asyncGenFnProto, "constructor", { value: __blockedFn, writable: false, configurable: false });
+  }
+  Object.defineProperty(Function.prototype, "constructor", { value: __blockedFn, writable: false, configurable: false });
+} catch {
+  // Ignore if runtime freezes constructor property
+}
 
 const __logs = [];
 const __pushLog = (prefix, args) => {
@@ -432,8 +517,11 @@ __run().then(res => {
       const sandboxId = crypto.randomUUID();
       const internalController = new AbortController();
 
-      // Spawn child with V8 memory cap (--max-old-space-size=128), empty env, and detached process group (POSIX)
-      const child = spawn(process.execPath, ["--max-old-space-size=128", scriptPath], {
+      // Spawn child with OS-level Node permission isolation (read-only single script file,
+      // zero FS write, zero child_process, zero worker_threads, zero native addons),
+      // V8 memory cap (--max-old-space-size=128), empty env, and detached process group (POSIX).
+      const nodeArgs = buildSandboxNodeArgs(scriptPath);
+      const child = spawn(process.execPath, nodeArgs, {
         stdio: ["ignore", "pipe", "pipe"],
         env: Object.create(null),
         detached: process.platform !== "win32",

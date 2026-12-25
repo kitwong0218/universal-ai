@@ -389,9 +389,33 @@ export const localMemoryRepository: MemoryRepository = {
     const items = readStorage();
     const idx = items.findIndex((item) => item.id === id);
     if (idx === -1) return null;
+    const prev = items[idx];
+    const nextSource: MemoryItem["source"] =
+      patch.source === "agent_proposed" ? "agent_proposed" : patch.source === "manual" ? "manual" : prev.source;
+    const nextVerified =
+      nextSource === "agent_proposed"
+        ? false
+        : typeof patch.verified === "boolean"
+          ? patch.verified
+          : prev.verified;
+    const nextConfidence: MemoryItem["confidence"] =
+      nextSource === "agent_proposed"
+        ? "provisional"
+        : patch.confidence === "verified" ||
+            patch.confidence === "provisional" ||
+            patch.confidence === "user_asserted"
+          ? patch.confidence
+          : nextVerified
+            ? prev.confidence
+            : "provisional";
     const updated: MemoryItem = {
-      ...items[idx],
+      ...prev,
       ...patch,
+      id: prev.id,
+      createdAt: prev.createdAt,
+      source: nextSource,
+      verified: nextVerified,
+      confidence: nextConfidence,
       schemaVersion: MEMORY_SCHEMA_VERSION,
       updatedAt: new Date().toISOString(),
     };

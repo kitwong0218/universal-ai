@@ -1,4 +1,4 @@
-name: Opportunity Engine CI
+name: Universal AI Security & CI
 
 on:
   push:
@@ -20,14 +20,23 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install dependencies
+      - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
+
+      - name: Dependency vulnerability scan
+        run: bun audit
+
+      - name: TypeScript typecheck
+        run: npm run lint
 
       - name: Run Opportunity Engine tests
         run: npm run test:opportunity
 
-      - name: TypeScript typecheck
-        run: npm run lint
+      - name: Run 17-category security regression tests
+        run: npm run test:security
+
+      - name: Run all offline test suites
+        run: npm run test:all
 
       - name: Production build
         run: npm run build

@@ -507,47 +507,57 @@ export function checkDagCycles(
 /**
  * Extracts and tags verification attributes based on agent role and output evidence.
  */
-function extractVerification(
+export function extractVerification(
   agentId: AgentId,
-  output: string
+  output: string,
+  trace: Array<{ kind?: string; label?: string; status?: string }> = [],
+  citations: Array<{ url: string; title?: string }> = []
 ): TaskVerification {
   if (agentId === "research") {
-    const urlRegex = /https?:\/\/[^\s)\]]+/g;
-    const matches = Array.from(new Set(output.match(urlRegex) ?? []));
-    if (matches.length > 0) {
+    const validCitations = citations
+      .map((c) => c.url)
+      .filter((u) => typeof u === "string" && /^https?:\/\//i.test(u));
+    if (validCitations.length > 0) {
       return {
         status: "verified",
-        notes: `已核实权威检索证据，包含 ${matches.length} 处来源引用。`,
-        citations: matches.slice(0, 8),
+        notes: `已核实真实联网检索证据（来自工具 citations），包含 ${validCitations.length} 处来源引用。`,
+        citations: Array.from(new Set(validCitations)).slice(0, 8),
       };
     }
     return {
       status: "unverified",
-      notes: "研究结论缺少明确的外部来源链接支撑，标记为未经验证事实。",
+      notes: "未检测到真实的联网检索工具引用（citations），仅凭正文文本链接不可标记为已核验。",
       citations: [],
     };
   }
 
   if (agentId === "coding") {
-    const hasCodeBlock = /```(?:javascript|js|typescript|ts)[\s\S]*?```/.test(output);
-    const mentionsExecution =
-      output.includes("沙箱") ||
-      output.includes("stdout") ||
-      output.includes("输出") ||
-      output.includes("测试");
-    const hasFailed = output.includes("执行失败") || output.includes("Error:") || output.includes("SyntaxError");
+    const hasRealSandboxRun = trace.some(
+      (step) =>
+        step.kind === "tool_result" &&
+        step.status === "ok" &&
+        /(沙箱|代码执行|execute_javascript)/i.test(String(step.label ?? ""))
+    );
+    const hasSandboxError = trace.some(
+      (step) =>
+        step.kind === "tool_result" &&
+        step.status === "error" &&
+        /(沙箱|代码执行|execute_javascript)/i.test(String(step.label ?? ""))
+    );
 
-    if (hasCodeBlock && mentionsExecution && !hasFailed) {
+    if (hasRealSandboxRun && !hasSandboxError) {
       return {
         status: "verified",
-        notes: "代码逻辑与独立沙箱运行测试已通过验证。",
+        notes: "已核验真实工具轨迹中的沙箱执行成功记录。",
         hasCodeExecution: true,
         testsPassed: true,
       };
     }
     return {
       status: "unverified",
-      notes: "代码未在沙箱中成功执行验证或测试未完全通过。",
+      notes: hasSandboxError
+        ? "沙箱执行轨迹存在错误，未通过验证。"
+        : "工具执行轨迹中未检测到真实沙箱运行记录，拒绝仅凭文本代码块标记为已验证。",
       hasCodeExecution: false,
       testsPassed: false,
     };
@@ -562,31 +572,45 @@ function extractVerification(
         notes: "计算结果中包含 NaN 或除以零异常，存在数值争议。",
       };
     }
-    const hasNumbers = /\d+(?:\.\d+)?%?/.test(output);
-    if (hasNumbers) {
+    const hasRealCalcRun = trace.some(
+      (step) =>
+        step.kind === "tool_result" &&
+        step.status === "ok" &&
+        /(沙箱|代码执行|execute_javascript|外部 API)/i.test(String(step.label ?? ""))
+    );
+    if (hasRealCalcRun) {
       return {
         status: "verified",
-        notes: "数值格式与统计公式核验无误。",
+        notes: "已核验真实沙箱/数据工具执行轨迹且无异常数值。",
       };
     }
     return {
       status: "unverified",
-      notes: "输出未包含确切的量化数值或统计结果。",
+      notes: "未检测到真实计算工具执行轨迹，拒绝仅凭正文中包含数字标记为已核验。",
     };
   }
 
   if (agentId === "executor") {
-    const hasStatus =
-      output.includes("HTTP") || output.includes("状态码") || output.includes("status");
+    const hasRealApiOk = trace.some(
+      (step) =>
+        step.kind === "tool_result" &&
+        step.status === "ok" &&
+        /(外部|API|HTTP|工作区|定时|技能)/i.test(String(step.label ?? ""))
+    );
     return {
-      status: hasStatus ? "verified" : "unverified",
-      notes: hasStatus ? "外部 API 执行已得到网关响应验证。" : "外部调用尚未获得有效确认响应。",
+      status: hasRealApiOk ? "verified" : "unverified",
+      notes: hasRealApiOk
+        ? "已核验真实工具执行轨迹并得到成功响应。"
+        : "工具执行轨迹中未检测到成功执行的外部调用记录，拒绝仅凭文本关键词标记为已验证。",
     };
   }
 
+  const hasAnyRealToolOk = trace.some((step) => step.kind === "tool_result" && step.status === "ok");
   return {
-    status: "verified",
-    notes: "主协调任务综合完成。",
+    status: hasAnyRealToolOk ? "verified" : "unverified",
+    notes: hasAnyRealToolOk
+      ? "主协调任务已结合真实工具轨迹完成。"
+      : "主协调任务仅生成综合文本（未附带工具实测证据），标记为待核实。",
   };
 }
 
@@ -835,6 +859,7 @@ export async function executeSubAgentTask(params: {
   externalTools?: ExternalToolConfig[];
   signal?: AbortSignal;
   confirmedIdempotencyKeys?: string[];
+  requireWriteConfirmation?: boolean;
   ledger?: ExecutionLedger;
   externalApiDispatcher?: Dispatcher;
   geminiClientOverride?: {
@@ -945,6 +970,7 @@ export async function executeSubAgentTask(params: {
             workflowId,
             taskId,
             confirmedIdempotencyKeys: params.confirmedIdempotencyKeys,
+            requireWriteConfirmation: params.requireWriteConfirmation,
             ledger: params.ledger,
           },
           sideEffectLog,
@@ -964,8 +990,13 @@ export async function executeSubAgentTask(params: {
           };
         }
 
-        // Run validation and evaluation
-        const verification = extractVerification(params.task.agentId, res.reply);
+        // Run validation strictly grounded in real tool trace & citations
+        const verification = extractVerification(
+          params.task.agentId,
+          res.reply,
+          res.trace,
+          res.citations
+        );
         const evaluation = evaluateTaskCompleteness(res.reply, verification.status);
 
         return {
@@ -1114,13 +1145,14 @@ export async function evaluateDynamicReplanning(params: {
     };
   }
 
-  // Check tasks needing dynamic expansion
+  // Check completed tasks with gaps AND failed tasks (excluding user-confirmation blocks)
   const tasksNeedingAction = params.tasks.filter(
     (t) =>
-      t.status === "completed" &&
-      t.evaluation &&
-      t.evaluation.needsDynamicTask &&
-      t.evaluation.issues.length > 0
+      (t.status === "completed" &&
+        t.evaluation &&
+        t.evaluation.needsDynamicTask &&
+        t.evaluation.issues.length > 0) ||
+      (t.status === "failed" && !t.requiresUserConfirmation)
   );
 
   if (tasksNeedingAction.length === 0) {
@@ -1132,10 +1164,12 @@ export async function evaluateDynamicReplanning(params: {
   }
 
   const issueDescriptions = tasksNeedingAction
-    .map(
-      (t) =>
-        `- 任务 [${t.taskId}]（${t.agentName}）：问题 = ${t.evaluation?.issues.join("，")}；建议 = ${t.evaluation?.suggestedNextAction}`
-    )
+    .map((t) => {
+      if (t.status === "failed") {
+        return `- 失败任务 [${t.taskId}]（${t.agentName}）：错误 = ${t.error || "执行失败"}；建议 = 调整策略或拆解为更小替代步骤`;
+      }
+      return `- 任务 [${t.taskId}]（${t.agentName}）：问题 = ${t.evaluation?.issues.join("，")}；建议 = ${t.evaluation?.suggestedNextAction}`;
+    })
     .join("\n");
 
   const prompt = [
@@ -1358,10 +1392,16 @@ export async function verifyCrossAgentConsistency(params: {
       throw createAbortError();
     }
     return {
-      evaluated: true,
-      consistent: true,
-      conflicts: [],
-      synthesis: `跨 Agent 核验调用完成（默认一致）：${err instanceof Error ? err.message : String(err)}`,
+      evaluated: false,
+      consistent: false,
+      conflicts: [
+        {
+          sourceTask: "system",
+          targetTask: "cross-verification",
+          issue: "跨 Agent 一致性核验异常，按 fail-closed 策略标记为未确认一致。",
+        },
+      ],
+      synthesis: `跨 Agent 核验未完成（fail-closed，请人工复核）：${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }

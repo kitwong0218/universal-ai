@@ -37,6 +37,7 @@ export interface StoredChatMessage {
 
 export interface StoredChatSession {
   id: string;
+  ownerSessionId?: string;
   title: string;
   agentId: "orchestrator" | "research" | "coding" | "data" | "executor";
   createdAt: string;
@@ -63,6 +64,7 @@ export interface StoredMemoryItem {
 const VALID_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
 const VALID_AGENTS = new Set(["orchestrator", "research", "coding", "data", "executor"]);
 const VALID_CATEGORIES = new Set(["knowledge", "project", "progress"]);
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const MAX_SESSIONS = 200;
 const MAX_MESSAGES_PER_SESSION = 400;
@@ -278,6 +280,9 @@ function sanitizeSessionPayload(raw: unknown): StoredChatSession {
 
   return {
     id,
+    ...(typeof obj.ownerSessionId === "string" && VALID_ID_RE.test(obj.ownerSessionId.trim())
+      ? { ownerSessionId: obj.ownerSessionId.trim() }
+      : {}),
     title: sanitizeString(obj.title || "新对话", 120) || "新对话",
     agentId,
     createdAt: typeof obj.createdAt === "string" ? obj.createdAt : now,
@@ -308,7 +313,6 @@ function sanitizeMemoryItem(raw: unknown): StoredMemoryItem | null {
         .slice(0, 6)
     : [];
 
-  const schemaVersion = typeof obj.schemaVersion === "number" ? obj.schemaVersion : 1;
   let verified = Boolean(obj.verified);
   let confidence: StoredMemoryItem["confidence"] =
     obj.confidence === "verified" ||
@@ -319,8 +323,9 @@ function sanitizeMemoryItem(raw: unknown): StoredMemoryItem | null {
         ? "verified"
         : "provisional";
 
-  // Keep schema v2 security invariant: legacy v1 agent_proposed items cannot stay implicitly verified
-  if (schemaVersion < 2 && source === "agent_proposed") {
+  // Strict security invariant: agent_proposed memories can NEVER self-promote to verified,
+  // regardless of caller-supplied schemaVersion!
+  if (source === "agent_proposed") {
     verified = false;
     confidence = "provisional";
   }
@@ -412,6 +417,75 @@ export function deleteStoredSession(sessionId: string): boolean {
   if (!fs.existsSync(filePath)) return false;
   fs.unlinkSync(filePath);
   return true;
+}
+
+export function listStoredSessionsForOwner(ownerSessionId: string): StoredChatSession[] {
+  if (!ownerSessionId || !VALID_ID_RE.test(ownerSessionId)) {
+    throw new LocalStorageSecurityError(403, "SESSION_REQUIRED", "缺少合法的会话身份。");
+  }
+  return listStoredSessions().filter((s) => s.ownerSessionId === ownerSessionId);
+}
+
+export function getStoredSessionForOwner(
+  sessionId: string,
+  ownerSessionId: string
+): StoredChatSession | null {
+  if (!ownerSessionId || !VALID_ID_RE.test(ownerSessionId)) {
+    throw new LocalStorageSecurityError(403, "SESSION_REQUIRED", "缺少合法的会话身份。");
+  }
+  const existing = getStoredSession(sessionId);
+  if (!existing) return null;
+  if (existing.ownerSessionId !== ownerSessionId) {
+    throw new LocalStorageSecurityError(403, "FORBIDDEN", "无权访问其他会话的历史记录。");
+  }
+  return existing;
+}
+
+export function saveStoredSessionForOwner(
+  rawSession: unknown,
+  ownerSessionId: string
+): StoredChatSession {
+  if (!ownerSessionId || !VALID_ID_RE.test(ownerSessionId)) {
+    throw new LocalStorageSecurityError(403, "SESSION_REQUIRED", "缺少合法的会话身份。");
+  }
+  const clean = sanitizeSessionPayload(rawSession);
+  const existing = getStoredSession(clean.id);
+  if (existing && existing.ownerSessionId !== ownerSessionId) {
+    throw new LocalStorageSecurityError(403, "FORBIDDEN", "无权覆盖其他会话的历史记录。");
+  }
+  return saveStoredSession({ ...clean, ownerSessionId });
+}
+
+export function renameStoredSessionForOwner(
+  sessionId: string,
+  rawTitle: unknown,
+  ownerSessionId: string
+): StoredChatSession | null {
+  const existing = getStoredSessionForOwner(sessionId, ownerSessionId);
+  if (!existing) return null;
+  return renameStoredSession(sessionId, rawTitle);
+}
+
+export function deleteStoredSessionForOwner(
+  sessionId: string,
+  ownerSessionId: string
+): boolean {
+  const existing = getStoredSessionForOwner(sessionId, ownerSessionId);
+  if (!existing) return false;
+  return deleteStoredSession(sessionId);
+}
+
+export function sanitizeUntrustedMemories(rawItems: unknown): StoredMemoryItem[] {
+  if (!Array.isArray(rawItems)) return [];
+  const seen = new Set<string>();
+  const cleanItems: StoredMemoryItem[] = [];
+  for (const entry of rawItems.slice(0, MAX_MEMORIES)) {
+    const clean = sanitizeMemoryItem(entry);
+    if (!clean || seen.has(clean.id)) continue;
+    seen.add(clean.id);
+    cleanItems.push(clean);
+  }
+  return cleanItems;
 }
 
 export function listStoredMemories(): {
@@ -511,13 +585,21 @@ function sanitizeExternalToolConfig(raw: unknown): ExternalToolConfig | null {
 
   let headers: Record<string, string> | undefined;
   if (obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)) {
-    const next: Record<string, string> = {};
+    const next: Record<string, string> = Object.create(null);
     for (const [k, v] of Object.entries(obj.headers as Record<string, unknown>).slice(0, 12)) {
-      if (typeof v === "string" && k.trim() && k.length <= 64 && v.length <= 512 && !/[\r\n]/.test(k + v)) {
-        next[k.trim()] = v.trim();
+      const cleanKey = k.trim();
+      if (
+        typeof v === "string" &&
+        cleanKey &&
+        !DANGEROUS_KEYS.has(cleanKey.toLowerCase()) &&
+        cleanKey.length <= 64 &&
+        v.length <= 512 &&
+        !/[\r\n]/.test(k + v)
+      ) {
+        next[cleanKey] = v.trim();
       }
     }
-    if (Object.keys(next).length > 0) headers = next;
+    if (Object.keys(next).length > 0) headers = { ...next };
   }
 
   return {
@@ -586,9 +668,10 @@ export function loadWhatsAppState(): PersistedWhatsAppState {
   if (!raw || typeof raw !== "object") {
     return { histories: {} };
   }
-  const histories: PersistedWhatsAppState["histories"] = {};
+  const histories: PersistedWhatsAppState["histories"] = Object.create(null);
   if (raw.histories && typeof raw.histories === "object" && !Array.isArray(raw.histories)) {
     for (const [chatKey, turns] of Object.entries(raw.histories).slice(0, 20)) {
+      if (!chatKey || DANGEROUS_KEYS.has(chatKey.toLowerCase())) continue;
       if (!Array.isArray(turns)) continue;
       histories[chatKey] = turns
         .filter(

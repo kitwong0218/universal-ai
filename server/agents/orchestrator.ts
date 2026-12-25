@@ -8,7 +8,11 @@ import type { Dispatcher } from "undici";
 import { sanitizeString } from "../security.ts";
 import { buildBuiltinTools, resolveExternalToolPolicy, type ExternalToolConfig } from "../tools/definitions.ts";
 import { callExternalApi } from "../tools/externalApi.ts";
-import type { ExecutionLedger, SideEffectExecutionTrace } from "../tools/executionLedger.ts";
+import {
+  generateIdempotencyKey,
+  type ExecutionLedger,
+  type SideEffectExecutionTrace,
+} from "../tools/executionLedger.ts";
 import { executeInSandbox } from "../tools/sandbox.ts";
 import {
   listWorkspaceFiles,
@@ -42,6 +46,25 @@ import {
   type PendingConfirmation,
 } from "../tools/confirmationLock.ts";
 import { getAgentById, type AgentId } from "./registry.ts";
+
+const HIGH_RISK_COMMITMENT_RE =
+  /(\/pay(?:ment|out)?\b|\/checkout\b|\/charge\b|\/purchase\b|\/billing\b|\/subscribe\b|\/transfer\b|\/deposit\b|\/withdraw\b|\/contract\b|\/sign(?:ature|ing)?\b|\/legal\b|付款|支付|扣款|转账|充值|押金|保证金|下单|购买|签约|合同|法律承诺|信用卡|银行卡|credit[_\s-]?card|card[_\s-]?number|bank[_\s-]?account|iban|swift)/i;
+
+export function detectHighRiskCommitment(params: {
+  url?: string;
+  toolName?: string;
+  description?: string;
+  body?: unknown;
+}): string | null {
+  const haystack = [
+    params.url ?? "",
+    params.toolName ?? "",
+    params.description ?? "",
+    params.body !== undefined ? JSON.stringify(params.body).slice(0, 1500) : "",
+  ].join(" ");
+  const match = haystack.match(HIGH_RISK_COMMITMENT_RE);
+  return match ? `检测到敏感操作特征「${match[0].slice(0, 32)}」` : null;
+}
 
 export interface MemoryItemPayload {
   id: string;
@@ -716,12 +739,26 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
           }
           const isWriteMethod = policy.sideEffect === "write";
           const bodyPayload = isWriteMethod ? args.jsonBody : undefined;
+          const highRiskCommitmentReason = isWriteMethod
+            ? detectHighRiskCommitment({
+                url: targetUrl,
+                toolName: fnName,
+                description: extConfig.description,
+                body: bodyPayload,
+              })
+            : null;
 
-          if (isWriteMethod && req.executionContext?.requireWriteConfirmation) {
+          if (
+            isWriteMethod &&
+            (req.executionContext?.requireWriteConfirmation || highRiskCommitmentReason)
+          ) {
+            const warningPrefix = highRiskCommitmentReason
+              ? `【高危资金/签约/法律承诺拦截：${highRiskCommitmentReason}，必须人工明确授权】`
+              : "";
             const pending = enqueuePendingConfirmation({
               sessionId,
               actionType: "external_api_write",
-              summary: `向外部 API「${extConfig.name}」发送 ${policy.method} 写请求：${targetUrl}`,
+              summary: `${warningPrefix}向外部 API「${extConfig.name}」发送 ${policy.method} 写请求：${targetUrl}`,
               payload: {
                 toolName: fnName,
                 url: targetUrl,
@@ -752,6 +789,18 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
               jsonBody: bodyPayload ?? null,
             };
 
+            const expectedIdempotencyKey = isWriteMethod
+              ? generateIdempotencyKey({
+                  sessionId,
+                  workflowId: req.executionContext?.workflowId || "default",
+                  taskId: req.executionContext?.taskId || "default-task",
+                  toolName: fnName,
+                  method: policy.method,
+                  url: targetUrl,
+                  args: logicalArgs,
+                })
+              : "";
+
             const apiRes = await callExternalApi(
               {
                 url: targetUrl,
@@ -766,7 +815,9 @@ export async function runOrchestrator(req: OrchestratorRequest): Promise<Orchest
                   taskId: req.executionContext?.taskId || "default-task",
                   toolName: fnName,
                   args: logicalArgs,
-                  userConfirmedUncertainRetry: confirmedKeys.size > 0,
+                  userConfirmedUncertainRetry: Boolean(
+                    expectedIdempotencyKey && confirmedKeys.has(expectedIdempotencyKey)
+                  ),
                   ledger: req.executionContext?.ledger,
                 },
               },

@@ -165,6 +165,7 @@ export async function executePlanStep(params: {
   fallbackConfig?: FallbackConfig;
   memories?: MemoryItemPayload[];
   externalTools?: ExternalToolConfig[];
+  requireWriteConfirmation?: boolean;
   signal?: AbortSignal;
 }): Promise<{
   output: string;
@@ -219,6 +220,7 @@ export async function executePlanStep(params: {
       sessionId: params.sessionId || "default-session",
       workflowId: params.planId || "planner",
       taskId: params.step.id || "step",
+      requireWriteConfirmation: params.requireWriteConfirmation ?? true,
     },
   });
 

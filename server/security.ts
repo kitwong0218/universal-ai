@@ -12,6 +12,11 @@ const BLOCKED_HOSTNAMES = new Set([
   "instance-data",
 ]);
 
+const BLOCKED_PORTS = new Set([
+  21, 22, 23, 25, 53, 110, 111, 135, 137, 138, 139, 143, 389, 445, 465, 587, 636, 993, 995,
+  1433, 1521, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 9200, 9300, 11211, 27017,
+]);
+
 export function isPrivateIpv4(ip: string): boolean {
   if (net.isIPv4(ip) === false) return true;
   const parts = ip.split(".").map((segment) => Number(segment));
@@ -228,6 +233,16 @@ export async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
   }
   if (parsed.username || parsed.password) {
     throw new Error("不允许在 URL 中内嵌账号或密码。");
+  }
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535 || BLOCKED_PORTS.has(portNum)) {
+      reportSecurityEvent({
+        category: "ssrf_probe",
+        detail: `拦截高危/受限端口探测：${parsed.port}`,
+      });
+      throw new Error(`出于安全策略，已拦截访问受限端口（${parsed.port}）的请求。`);
+    }
   }
 
   const host = parsed.hostname
