@@ -238,11 +238,27 @@ async function main() {
 
   // 3.3 Network egress isolation (--network=none + seccomp socket deny)
   const netProbe = runDirectContainerNodeProbe(`
+    const fs = require("node:fs");
     const os = require("node:os");
     const net = require("node:net");
     const dgram = require("node:dgram");
     (async () => {
-      const ifaces = Object.keys(os.networkInterfaces());
+      let ifaces = [];
+      let ifaceErr = "";
+      try {
+        ifaces = Object.keys(os.networkInterfaces());
+      } catch (e) {
+        ifaceErr = (e && (e.code || e.info?.code || e.message)) || "ERROR";
+      }
+      let procNetDevs = [];
+      try {
+        const raw = fs.readFileSync("/proc/net/dev", "utf8");
+        procNetDevs = raw
+          .split("\\n")
+          .slice(2)
+          .map((line) => line.split(":")[0].trim())
+          .filter(Boolean);
+      } catch {}
       let tcpErr = "";
       await new Promise((r) => {
         try {
@@ -254,13 +270,24 @@ async function main() {
         }
       });
       let udpErr = "";
-      try {
-        const u = dgram.createSocket("udp4");
-        u.close();
-        udpErr = "CREATED";
-      } catch (e) {
-        udpErr = e.code || e.message;
-      }
+      await new Promise((r) => {
+        try {
+          const u = dgram.createSocket("udp4");
+          u.on("error", (e) => {
+            udpErr = e.code || e.message;
+            try { u.close(); } catch {}
+            r();
+          });
+          u.send(Buffer.from("probe"), 53, "1.1.1.1", (e) => {
+            if (!udpErr) udpErr = e ? (e.code || e.message) : "SENT";
+            try { u.close(); } catch {}
+            r();
+          });
+        } catch (e) {
+          udpErr = e.code || e.message;
+          r();
+        }
+      });
       let fetchErr = "";
       try {
         await fetch("http://169.254.169.254/latest/meta-data/", {
@@ -270,17 +297,25 @@ async function main() {
       } catch (e) {
         fetchErr = (e && (e.code || e.cause?.code || e.message)) || "ERROR";
       }
-      console.log(JSON.stringify({ ifaces, tcpErr, udpErr, fetchErr }));
+      console.log(JSON.stringify({ ifaces, ifaceErr, procNetDevs, tcpErr, udpErr, fetchErr }));
     })();
   `);
   const netData = JSON.parse(netProbe.stdout.trim().split("\n").pop() || "{}");
+  const noExtIfaces =
+    Array.isArray(netData.ifaces) &&
+    !netData.ifaces.some((i: string) => i.startsWith("eth") || i.startsWith("ens")) &&
+    Array.isArray(netData.procNetDevs) &&
+    !netData.procNetDevs.some((i: string) => i.startsWith("eth") || i.startsWith("ens"));
   check(
-    "3.3 --network=none & seccomp socket block prevent loopback/external TCP, UDP, and metadata fetch",
+    "3.3 --network=none & seccomp socket block prevent interface netlink, loopback/external TCP, UDP, and metadata fetch",
     netProbe.status === 0 &&
-      Array.isArray(netData.ifaces) &&
-      !netData.ifaces.some((i: string) => i.startsWith("eth") || i.startsWith("ens")) &&
+      noExtIfaces &&
+      (Boolean(netData.ifaceErr) || netData.ifaces.length <= 1) &&
+      Boolean(netData.tcpErr) &&
       netData.tcpErr !== "CONNECTED" &&
-      netData.udpErr !== "CREATED" &&
+      Boolean(netData.udpErr) &&
+      netData.udpErr !== "SENT" &&
+      Boolean(netData.fetchErr) &&
       netData.fetchErr !== "FETCHED",
     JSON.stringify(netData)
   );
@@ -297,12 +332,12 @@ async function main() {
     } catch (e) {
       listenErr = e.code || e.message;
     }
-    const unshare = cp.spawnSync("/usr/bin/unshare", ["-U", "true"], { encoding: "utf8" });
+    const unshare = cp.spawnSync("/usr/bin/unshare", ["-U", "true"], { stdio: "ignore" });
     setTimeout(() => {
       console.log(JSON.stringify({
         listenErr,
+        unshareSpawnErr: unshare.error ? (unshare.error.code || unshare.error.message) : "",
         unshareStatus: unshare.status,
-        unshareStderr: (unshare.stderr || "").trim(),
       }));
     }, 50);
   `);
@@ -311,7 +346,9 @@ async function main() {
     "3.4 Seccomp blocks AF_INET sockets and unshare(CLONE_NEWUSER) inside container",
     seccompProbe.status === 0 &&
       Boolean(seccompData.listenErr) &&
-      seccompData.unshareStatus !== 0,
+      !seccompData.unshareSpawnErr &&
+      seccompData.unshareStatus !== 0 &&
+      seccompData.unshareStatus !== null,
     JSON.stringify(seccompData)
   );
 
@@ -338,9 +375,10 @@ async function main() {
   `);
   const cgroupData = JSON.parse(cgroupProbe.stdout.trim().split("\n").pop() || "{}");
   check(
-    "3.5 cgroups v2 enforces memory.max=134217728 (128MiB), pids.max=32, cpu.max=50000 100000",
+    "3.5 cgroups v2 enforces memory.max=134217728 (128MiB), memory.swap.max=0 (if present), pids.max=32, cpu.max=50000 100000",
     cgroupProbe.status === 0 &&
       cgroupData.memoryMax === "134217728" &&
+      (cgroupData.memorySwapMax === null || cgroupData.memorySwapMax === "0") &&
       cgroupData.pidsMax === "32" &&
       cgroupData.cpuMax === "50000 100000",
     JSON.stringify(cgroupData)
@@ -363,7 +401,7 @@ async function main() {
     `status=${oomAttack.status} sig=${oomAttack.signal} stderr=${oomAttack.stderr.slice(0, 120)}`
   );
 
-  // 3.7 Real PID bomb stopped by cgroups v2 pids.max=32
+  // 3.7 Real PID bomb stopped by cgroups v2 pids.max=32 (use lightweight /bin/sleep to isolate pids.max from memory.max OOM)
   const pidBombAttack = runDirectContainerNodeProbe(
     `
     const cp = require("node:child_process");
@@ -371,7 +409,7 @@ async function main() {
     let spawnErr = "";
     try {
       for (let i = 0; i < 64; i++) {
-        const c = cp.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+        const c = cp.spawn("/bin/sleep", ["5"], { stdio: "ignore" });
         c.on("error", (e) => { if (!spawnErr) spawnErr = e.code || e.message; });
         children.push(c);
       }
@@ -388,9 +426,12 @@ async function main() {
   );
   const pidBombData = JSON.parse(pidBombAttack.stdout.trim().split("\n").pop() || "{}");
   check(
-    "3.7 Process fork bomb stopped below 64 children by cgroups v2 pids.max=32",
+    "3.7 Process fork bomb stopped below 32 live PIDs by cgroups v2 pids.max=32",
     pidBombAttack.status === 0 &&
-      (pidBombData.spawned < 64 || Boolean(pidBombData.spawnErr)),
+      typeof pidBombData.spawned === "number" &&
+      pidBombData.spawned > 0 &&
+      pidBombData.spawned < 32 &&
+      Boolean(pidBombData.spawnErr),
     JSON.stringify(pidBombData)
   );
 
