@@ -749,6 +749,326 @@ console.log(JSON.stringify({ res, active: getActiveSandboxCount() }));
     runnerProc.stdout || runnerProc.stderr
   );
 
+  // 8. Container Cleanup, Escalation Timer, Startup Race & Cleanup-Failure Regression
+  console.log("\n--- 8. Docker Container Cleanup, Escalation, Startup Race & Failure Handling ---");
+  const lifecycleHarnessDir = fs.mkdtempSync(path.join(os.tmpdir(), "uai-docker-lc-"));
+  const stateDir = path.join(lifecycleHarnessDir, "containers");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const harnessCfgPath = path.join(lifecycleHarnessDir, "harness-config.json");
+  const setHarnessCfg = (mode: string, logFile = "") => {
+    fs.writeFileSync(
+      harnessCfgPath,
+      JSON.stringify({ stateDir, mode, logFile }),
+      "utf-8"
+    );
+  };
+  const fakeDockerLc = path.join(lifecycleHarnessDir, "fake-docker-lc.cjs");
+  const lcScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+
+const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(harnessCfgPath)}, "utf-8"));
+const args = process.argv.slice(2);
+const cmd = args[0] || "";
+const stateDir = cfg.stateDir;
+const mode = cfg.mode || "normal";
+const logFile = cfg.logFile || "";
+if (logFile) {
+  fs.appendFileSync(logFile, JSON.stringify({ t: Date.now(), args }) + "\\n");
+}
+
+function markerPath(name) {
+  return path.join(stateDir, name + ".state");
+}
+
+if (cmd === "--version") {
+  console.log("Docker version 27.0.0-fake");
+  process.exit(0);
+}
+
+if (cmd === "image" && args[1] === "inspect") {
+  console.log("sha256:fakeimage001");
+  process.exit(0);
+}
+
+if (cmd === "container" && args[1] === "inspect") {
+  const name = args[args.length - 1];
+  const p = markerPath(name);
+  if (mode === "cleanup_hang") {
+    setTimeout(() => process.exit(0), 10000);
+    return;
+  }
+  if (fs.existsSync(p)) {
+    const st = fs.readFileSync(p, "utf-8").trim() || "running";
+    if (mode === "removing_then_gone" && st === "removing") {
+      fs.unlinkSync(p);
+      console.log("removing");
+      process.exit(0);
+    }
+    console.log(st);
+    process.exit(0);
+  }
+  console.error("Error response from daemon: No such container: " + name);
+  process.exit(1);
+}
+
+if (cmd === "rm") {
+  const name = args[args.length - 1];
+  const p = markerPath(name);
+  if (mode === "cleanup_fail") {
+    console.error("Error response from daemon: permission denied removing " + name);
+    process.exit(1);
+  }
+  if (mode === "cleanup_hang") {
+    setTimeout(() => process.exit(0), 10000);
+    return;
+  }
+  if (fs.existsSync(p)) {
+    fs.unlinkSync(p);
+    console.log(name);
+    process.exit(0);
+  }
+  console.error("Error response from daemon: No such container: " + name);
+  process.exit(1);
+}
+
+if (cmd === "run") {
+  const nameIdx = args.indexOf("--name");
+  const name = nameIdx >= 0 ? args[nameIdx + 1] : "unknown";
+  const p = markerPath(name);
+
+  if (mode === "ignore_sigterm_timeout") {
+    fs.writeFileSync(p, "running");
+    process.on("SIGTERM", () => {
+      if (logFile) fs.appendFileSync(logFile, JSON.stringify({ t: Date.now(), sig: "SIGTERM" }) + "\\n");
+    });
+    setInterval(() => {}, 1000);
+    return;
+  }
+
+  if (mode === "late_create_race") {
+    // Wait 55ms before registering container in daemon, simulating in-flight ContainerCreate
+    // completing after the host already SIGKILLed the docker CLI on AbortSignal.
+    setTimeout(() => {
+      fs.writeFileSync(p, "created");
+    }, 55);
+    setInterval(() => {}, 1000);
+    return;
+  }
+
+  if (mode === "linger_after_normal_exit") {
+    // Simulate --rm lag where container remains exited in daemon after docker run CLI closes
+    let input = "";
+    process.stdin.on("data", (d) => { input += d.toString(); });
+    process.stdin.on("end", () => {
+      fs.writeFileSync(p, "exited");
+      process.stdout.write(JSON.stringify({ success: true, stdout: [], returnValue: "lingered-ok" }));
+      process.exit(0);
+    });
+    return;
+  }
+
+  if (mode === "cleanup_fail" || mode === "cleanup_hang") {
+    fs.writeFileSync(p, "exited");
+    process.stdout.write(JSON.stringify({ success: true, stdout: [], returnValue: "should-fail-cleanup" }));
+    process.exit(0);
+  }
+
+  process.exit(0);
+}
+
+process.exit(1);
+`;
+  fs.writeFileSync(fakeDockerLc, lcScript, { mode: 0o755 });
+
+  try {
+    // 8.1 SIGTERM -> SIGKILL escalation timer fires (~120ms) and is NOT cleared prematurely
+    const escLog = path.join(lifecycleHarnessDir, "esc.log");
+    setHarnessCfg("ignore_sigterm_timeout", escLog);
+    const escProc = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "-e",
+        `import { executeInSandbox, getActiveSandboxCount } from ${JSON.stringify(
+          path.resolve("server/tools/sandbox.ts")
+        )}; const res = await executeInSandbox("while (true) {}"); console.log(JSON.stringify({ res, active: getActiveSandboxCount() }));`,
+      ],
+      {
+        env: {
+          ...process.env,
+          NODE_ENV: "production",
+          SANDBOX_RUNTIME: "docker",
+          SANDBOX_DOCKER_BIN: fakeDockerLc,
+          SANDBOX_SECCOMP_PROFILE: seccompPath,
+        },
+        encoding: "utf-8",
+        timeout: 12000,
+      }
+    );
+    const escOut = JSON.parse((escProc.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}"));
+    const escEntries = fs.existsSync(escLog)
+      ? fs
+          .readFileSync(escLog, "utf-8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : [];
+    const sawSigterm = escEntries.some((e) => e.sig === "SIGTERM");
+    const remainingAfterEsc = fs.readdirSync(stateDir).length;
+    check(
+      "8.1 SIGTERM -> SIGKILL escalation timer survives safeResolve (~120ms) & removes lingering container",
+      escProc.status === 0 &&
+        sawSigterm &&
+        escOut?.res?.success === false &&
+        String(escOut?.res?.error || "").includes("超时") &&
+        !String(escOut?.res?.error || "").includes("SANDBOX_CONTAINER_CLEANUP_FAILED") &&
+        escOut?.active === 0 &&
+        remainingAfterEsc === 0,
+      `sigterm=${sawSigterm} err=${escOut?.res?.error || ""} leftover=${remainingAfterEsc}`
+    );
+
+    // 8.2 Startup-vs-cleanup race: container created in daemon AFTER docker CLI is SIGKILLed on AbortSignal
+    setHarnessCfg("late_create_race");
+    const raceProc = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "-e",
+        `import { executeInSandbox, getActiveSandboxCount } from ${JSON.stringify(
+          path.resolve("server/tools/sandbox.ts")
+        )}; const ac = new AbortController(); setTimeout(() => ac.abort(), 35); const res = await executeInSandbox("while (true) {}", ac.signal); console.log(JSON.stringify({ res, active: getActiveSandboxCount() }));`,
+      ],
+      {
+        env: {
+          ...process.env,
+          NODE_ENV: "production",
+          SANDBOX_RUNTIME: "docker",
+          SANDBOX_DOCKER_BIN: fakeDockerLc,
+          SANDBOX_SECCOMP_PROFILE: seccompPath,
+        },
+        encoding: "utf-8",
+        timeout: 8000,
+      }
+    );
+    const raceOut = JSON.parse((raceProc.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}"));
+    // Allow 120ms to verify even an asynchronous post-return creation didn't sneak past cleanup
+    await new Promise((r) => setTimeout(r, 120));
+    const remainingAfterRace = fs.readdirSync(stateDir).length;
+    check(
+      "8.2 Startup-vs-cleanup race catches late daemon container materialized after early CLI SIGKILL",
+      raceProc.status === 0 &&
+        raceOut?.res?.success === false &&
+        String(raceOut?.res?.error || "").includes("取消") &&
+        !String(raceOut?.res?.error || "").includes("SANDBOX_CONTAINER_CLEANUP_FAILED") &&
+        raceOut?.active === 0 &&
+        remainingAfterRace === 0,
+      `err=${raceOut?.res?.error || ""} leftover=${remainingAfterRace}`
+    );
+
+    // 8.3 Bounded retry verifies container absent even when --rm lingers or status is 'removing'
+    setHarnessCfg("linger_after_normal_exit");
+    const lingerProc = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "-e",
+        `import { executeInSandbox, ensureDockerContainerRemoved, getActiveSandboxCount } from ${JSON.stringify(
+          path.resolve("server/tools/sandbox.ts")
+        )};
+        import fs from "node:fs";
+        import path from "node:path";
+        const r1 = await executeInSandbox("return 1;");
+        fs.writeFileSync(path.join(${JSON.stringify(stateDir)}, "uai-sbx-removing01.state"), "removing");
+        fs.writeFileSync(${JSON.stringify(harnessCfgPath)}, JSON.stringify({ stateDir: ${JSON.stringify(
+          stateDir
+        )}, mode: "removing_then_gone", logFile: "" }));
+        const r2 = await ensureDockerContainerRemoved(process.env.SANDBOX_DOCKER_BIN, "uai-sbx-removing01", { retryDelayMs: 30, totalTimeoutMs: 1000 });
+        console.log(JSON.stringify({ r1, r2, active: getActiveSandboxCount() }));`,
+      ],
+      {
+        env: {
+          ...process.env,
+          NODE_ENV: "production",
+          SANDBOX_RUNTIME: "docker",
+          SANDBOX_DOCKER_BIN: fakeDockerLc,
+          SANDBOX_SECCOMP_PROFILE: seccompPath,
+        },
+        encoding: "utf-8",
+        timeout: 8000,
+      }
+    );
+    const lingerOut = JSON.parse((lingerProc.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}"));
+    const remainingAfterLinger = fs.readdirSync(stateDir).length;
+    check(
+      "8.3 Normal exit actively verifies & removes lingering --rm container and retries 'removing' state",
+      lingerProc.status === 0 &&
+        lingerOut?.r1?.success === true &&
+        lingerOut?.r2?.ok === true &&
+        lingerOut?.r2?.attempts >= 2 &&
+        lingerOut?.active === 0 &&
+        remainingAfterLinger === 0,
+      `attempts=${lingerOut?.r2?.attempts} leftover=${remainingAfterLinger}`
+    );
+
+    // 8.4 Cleanup failure & hanging docker rm -f report explicit error cleanly within bounded timeout
+    setHarnessCfg("cleanup_fail");
+    const failProc = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "-e",
+        `import { executeInSandbox, ensureDockerContainerRemoved, getActiveSandboxCount } from ${JSON.stringify(
+          path.resolve("server/tools/sandbox.ts")
+        )};
+        import fs from "node:fs";
+        const failExec = await executeInSandbox("return 1;");
+        fs.writeFileSync(${JSON.stringify(harnessCfgPath)}, JSON.stringify({ stateDir: ${JSON.stringify(
+          stateDir
+        )}, mode: "cleanup_hang", logFile: "" }));
+        const t0 = Date.now();
+        const hangCleanup = await ensureDockerContainerRemoved(process.env.SANDBOX_DOCKER_BIN, "uai-sbx-hang01", { totalTimeoutMs: 450, perAttemptTimeoutMs: 180, maxAttempts: 2, retryDelayMs: 30 });
+        console.log(JSON.stringify({ failExec, hangCleanup, hangElapsed: Date.now() - t0, active: getActiveSandboxCount() }));`,
+      ],
+      {
+        env: {
+          ...process.env,
+          NODE_ENV: "production",
+          SANDBOX_RUNTIME: "docker",
+          SANDBOX_DOCKER_BIN: fakeDockerLc,
+          SANDBOX_SECCOMP_PROFILE: seccompPath,
+        },
+        encoding: "utf-8",
+        timeout: 10000,
+      }
+    );
+    const failOut = JSON.parse((failProc.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}"));
+    // Clean up fake marker from stateDir so temp cleanup succeeds cleanly
+    for (const f of fs.readdirSync(stateDir)) fs.rmSync(path.join(stateDir, f), { force: true });
+    check(
+      "8.4 Cleanup failure & hanging docker cleanup fail cleanly with SANDBOX_CONTAINER_CLEANUP_FAILED within bounded time",
+      failProc.status === 0 &&
+        failOut?.failExec?.success === false &&
+        String(failOut?.failExec?.error || "").includes("SANDBOX_CONTAINER_CLEANUP_FAILED") &&
+        failOut?.hangCleanup?.ok === false &&
+        String(failOut?.hangCleanup?.error || "").includes("SANDBOX_CONTAINER_CLEANUP_FAILED") &&
+        failOut?.hangElapsed < 1500 &&
+        failOut?.active === 0,
+      `hangElapsed=${failOut?.hangElapsed}ms failErr=${failOut?.failExec?.error || ""}`
+    );
+  } finally {
+    fs.rmSync(lifecycleHarnessDir, { recursive: true, force: true });
+  }
+
   console.log(`\n=== P0-1 Sandbox Regression Summary: ${passed} passed, ${failed} failed ===`);
   if (failed > 0) process.exit(1);
 }

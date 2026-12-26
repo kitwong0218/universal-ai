@@ -27,6 +27,21 @@ function check(name: string, cond: boolean, detail = "") {
   }
 }
 
+function listManagedDockerContainers(cfg: ReturnType<typeof getDockerSandboxConfig>): {
+  ok: boolean;
+  names: string[];
+  raw: string;
+} {
+  const res = spawnSync(
+    cfg.dockerBin,
+    ["ps", "-a", "--filter", "label=uai.sandbox.managed=true", "--format", "{{.Names}}"],
+    { env: buildDockerClientEnv(), encoding: "utf-8", timeout: 4000 }
+  );
+  const raw = String(res.stdout || "").trim();
+  const names = raw ? raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+  return { ok: res.status === 0, names, raw };
+}
+
 function runDirectContainerNodeProbe(inlineScript: string, timeoutMs = 8000): {
   status: number | null;
   signal: string | null;
@@ -442,21 +457,30 @@ async function main() {
   setTimeout(() => abortCtrl.abort(), 150);
   const cancelRes = await executeInSandbox("while (true) {}", abortCtrl.signal);
   const cancelElapsed = Date.now() - tStart;
+  const leakAfterCancel = listManagedDockerContainers(cfg);
   check(
     "4.1 AbortSignal terminates running Docker container under 1500ms & clears active registry",
-    cancelRes.success === false && cancelElapsed < 1500 && getActiveSandboxCount() === 0,
-    `elapsed=${cancelElapsed}ms err=${cancelRes.error}`
+    cancelRes.success === false &&
+      cancelElapsed < 1500 &&
+      getActiveSandboxCount() === 0 &&
+      leakAfterCancel.ok &&
+      leakAfterCancel.names.length === 0,
+    `elapsed=${cancelElapsed}ms err=${cancelRes.error} leaked=${leakAfterCancel.names.join(",") || "none"}`
   );
 
   const timeoutRes = await executeInSandbox("while (true) {}");
+  const leakAfterTimeout = listManagedDockerContainers(cfg);
   const stdoutFlood = await executeInSandbox(`return "A".repeat(${MAX_STDOUT_BYTES + 4096});`);
+  const leakAfterStdout = listManagedDockerContainers(cfg);
   const stderrFlood = await executeInSandbox(`const bad = "${"Z".repeat(MAX_STDERR_BYTES + 3000)}`);
+  const leakAfterStderr = listManagedDockerContainers(cfg);
   const batchRes = await Promise.all([
     executeInSandbox("return 10 + 1;"),
     executeInSandbox("return 20 + 2;"),
     executeInSandbox("return 30 + 3;"),
     executeInSandbox("return await Promise.resolve(44);"),
   ]);
+  const leakAfterBatch = listManagedDockerContainers(cfg);
   check(
     "4.2 Timeout, stdout/stderr overflow & 4-container concurrent batch behave cleanly",
     timeoutRes.success === false &&
@@ -472,6 +496,88 @@ async function main() {
     `timeout=${timeoutRes.success} (${timeoutRes.error || ""}) stdout=${stdoutFlood.success} (${stdoutFlood.error || ""}) stderr=${stderrFlood.success} (${stderrFlood.error || ""}) batch=${batchRes
       .map((r) => r.returnValue)
       .join(",")}`
+  );
+
+  const normalExitRes = await executeInSandbox(`return 6 * 7;`);
+  const leakAfterNormal = listManagedDockerContainers(cfg);
+  check(
+    "4.2a Normal container exit verifies zero leaked uai.sandbox.managed containers",
+    normalExitRes.success === true &&
+      normalExitRes.returnValue === "42" &&
+      getActiveSandboxCount() === 0 &&
+      leakAfterNormal.ok &&
+      leakAfterNormal.names.length === 0,
+    `leaked=${leakAfterNormal.names.join(",") || "none"}`
+  );
+
+  check(
+    "4.2b Timeout path leaves zero uai.sandbox.managed containers immediately after resolve",
+    leakAfterTimeout.ok && leakAfterTimeout.names.length === 0,
+    `leaked=${leakAfterTimeout.names.join(",") || "none"}`
+  );
+
+  check(
+    "4.2c Stdout overflow path leaves zero uai.sandbox.managed containers immediately after resolve",
+    leakAfterStdout.ok && leakAfterStdout.names.length === 0,
+    `leaked=${leakAfterStdout.names.join(",") || "none"}`
+  );
+
+  check(
+    "4.2d Stderr overflow path leaves zero uai.sandbox.managed containers immediately after resolve",
+    leakAfterStderr.ok && leakAfterStderr.names.length === 0,
+    `leaked=${leakAfterStderr.names.join(",") || "none"}`
+  );
+
+  const abnormalRes = await executeInSandbox(`throw new Error("boom-exit");`);
+  const leakAfterAbnormal = listManagedDockerContainers(cfg);
+  check(
+    "4.2e Abnormal error & concurrent batch exit leave zero uai.sandbox.managed containers",
+    abnormalRes.success === false &&
+      leakAfterAbnormal.ok &&
+      leakAfterAbnormal.names.length === 0 &&
+      leakAfterBatch.ok &&
+      leakAfterBatch.names.length === 0,
+    `abnormalLeaked=${leakAfterAbnormal.names.join(",") || "none"} batchLeaked=${
+      leakAfterBatch.names.join(",") || "none"
+    }`
+  );
+
+  // Rapid early-startup AbortSignal race against real Docker daemon + mixed concurrent cancel batch
+  const rapidRaceResults = await Promise.all(
+    [25, 70, 130].map((delayMs) => {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), delayMs);
+      return executeInSandbox("while (true) {}", ac.signal);
+    })
+  );
+  // Wait briefly beyond any daemon create/start lag to catch any delayed orphan container creation
+  await new Promise((r) => setTimeout(r, 250));
+  const leakAfterRapidRace = listManagedDockerContainers(cfg);
+
+  const mixAc = new AbortController();
+  setTimeout(() => mixAc.abort(), 90);
+  const mixedBatch = await Promise.all([
+    executeInSandbox("return 'mix-1';"),
+    executeInSandbox("while (true) {}", mixAc.signal),
+    executeInSandbox("throw new Error('mix-err');"),
+    executeInSandbox("return await Promise.resolve('mix-4');"),
+  ]);
+  const leakAfterMixed = listManagedDockerContainers(cfg);
+  check(
+    "4.2f Real Docker rapid early-abort race (25/70/130ms) & mixed concurrent exits leak zero containers",
+    rapidRaceResults.every((r) => r.success === false) &&
+      mixedBatch[0]?.success === true &&
+      mixedBatch[1]?.success === false &&
+      mixedBatch[2]?.success === false &&
+      mixedBatch[3]?.success === true &&
+      getActiveSandboxCount() === 0 &&
+      leakAfterRapidRace.ok &&
+      leakAfterRapidRace.names.length === 0 &&
+      leakAfterMixed.ok &&
+      leakAfterMixed.names.length === 0,
+    `raceLeaked=${leakAfterRapidRace.names.join(",") || "none"} mixedLeaked=${
+      leakAfterMixed.names.join(",") || "none"
+    }`
   );
 
   const leakedContainers = spawnSync(

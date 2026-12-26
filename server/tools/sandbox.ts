@@ -441,6 +441,318 @@ export function probeDockerSandbox(overrides?: DockerSandboxConfigOverrides): Do
   };
 }
 
+export interface DockerContainerCleanupResult {
+  ok: boolean;
+  containerName: string;
+  attempts: number;
+  removedByDaemon: boolean;
+  stillExists: boolean;
+  error?: string;
+}
+
+export interface DockerContainerCleanupOptions {
+  maxAttempts?: number;
+  totalTimeoutMs?: number;
+  perAttemptTimeoutMs?: number;
+  retryDelayMs?: number;
+  lateCreationRecheckMs?: number;
+}
+
+interface BoundedDockerCmdResult {
+  status: number | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
+function isDockerNoSuchContainerOutput(stderr: string, stdout = ""): boolean {
+  return /(?:no such container|could not find|not found|no such object)/i.test(
+    `${stderr}\n${stdout}`
+  );
+}
+
+function isDockerRemovalInProgressOutput(stderr: string): boolean {
+  return /(?:removal of container .* is already in progress|already in progress|is being removed)/i.test(
+    stderr
+  );
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runDockerCommandBounded(
+  dockerBin: string,
+  args: string[],
+  timeoutMs: number
+): Promise<BoundedDockerCmdResult> {
+  return await new Promise<BoundedDockerCmdResult>((resolve) => {
+    let settled = false;
+    let proc: ChildProcess | undefined;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    const finish = (res: BoundedDockerCmdResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => {
+      if (proc?.pid) {
+        terminateProcessGroup(proc.pid, process.platform !== "win32" ? proc.pid : null, "SIGKILL");
+      } else {
+        try {
+          proc?.kill("SIGKILL");
+        } catch {}
+      }
+      finish({
+        status: null,
+        timedOut: true,
+        stdout: Buffer.concat(stdoutChunks).toString("utf-8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf-8"),
+        error: `Docker 清理命令 (${args[0] || "cmd"}) 超时（>${timeoutMs}ms）`,
+      });
+    }, Math.max(50, timeoutMs));
+
+    try {
+      proc = spawn(dockerBin, args, {
+        env: buildDockerClientEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        if (stdoutBytes >= 4096) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        stdoutBytes += buf.byteLength;
+        stdoutChunks.push(buf);
+      });
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        if (stderrBytes >= 4096) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        stderrBytes += buf.byteLength;
+        stderrChunks.push(buf);
+      });
+      proc.once("close", (code) => {
+        finish({
+          status: code,
+          timedOut: false,
+          stdout: Buffer.concat(stdoutChunks).toString("utf-8"),
+          stderr: Buffer.concat(stderrChunks).toString("utf-8"),
+        });
+      });
+      proc.once("error", (err) => {
+        finish({
+          status: null,
+          timedOut: false,
+          stdout: Buffer.concat(stdoutChunks).toString("utf-8"),
+          stderr: Buffer.concat(stderrChunks).toString("utf-8"),
+          error: err.message,
+        });
+      });
+    } catch (err) {
+      finish({
+        status: null,
+        timedOut: false,
+        stdout: "",
+        stderr: "",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+}
+
+/**
+ * Ensures a managed sandbox container is genuinely absent from Docker daemon.
+ * Never relies on `--rm` alone: verifies with `docker container inspect`, runs bounded
+ * `docker rm -f` retries on active/exited/removing containers, and optionally re-probes
+ * after an early CLI kill to catch daemon-side container creation races.
+ */
+export async function ensureDockerContainerRemoved(
+  dockerBin: string,
+  containerName?: string,
+  options?: DockerContainerCleanupOptions
+): Promise<DockerContainerCleanupResult> {
+  if (!dockerBin || !containerName || !SAFE_CONTAINER_NAME_RE.test(containerName)) {
+    return {
+      ok: false,
+      containerName: containerName || "",
+      attempts: 0,
+      removedByDaemon: false,
+      stillExists: false,
+      error: "SANDBOX_CONTAINER_CLEANUP_FAILED: Docker CLI 或容器名称非法。",
+    };
+  }
+
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 5);
+  const totalTimeoutMs = Math.max(200, options?.totalTimeoutMs ?? 2500);
+  const perAttemptTimeoutMs = Math.max(120, options?.perAttemptTimeoutMs ?? 700);
+  const retryDelayMs = Math.max(20, options?.retryDelayMs ?? 70);
+  const lateCreationRecheckMs = Math.max(0, options?.lateCreationRecheckMs ?? 0);
+
+  const deadline = Date.now() + totalTimeoutMs;
+  let attempts = 0;
+  let recheckedAfterMissing = false;
+  let lastError = "";
+  let lastSeenPresent = false;
+
+  while (attempts < maxAttempts && Date.now() < deadline) {
+    attempts += 1;
+    const remaining = Math.max(50, deadline - Date.now());
+    const inspectTimeout = Math.min(perAttemptTimeoutMs, remaining);
+
+    const inspectRes = await runDockerCommandBounded(
+      dockerBin,
+      ["container", "inspect", "--format", "{{.State.Status}}", containerName],
+      inspectTimeout
+    );
+
+    const missingConfirmed =
+      inspectRes.status !== null &&
+      inspectRes.status !== 0 &&
+      !inspectRes.timedOut &&
+      !inspectRes.error &&
+      isDockerNoSuchContainerOutput(inspectRes.stderr, inspectRes.stdout);
+
+    if (missingConfirmed) {
+      lastSeenPresent = false;
+      if (
+        lateCreationRecheckMs > 0 &&
+        !recheckedAfterMissing &&
+        attempts < maxAttempts &&
+        deadline - Date.now() > 40
+      ) {
+        recheckedAfterMissing = true;
+        await sleepMs(Math.min(lateCreationRecheckMs, Math.max(0, deadline - Date.now())));
+        continue;
+      }
+      return {
+        ok: true,
+        containerName,
+        attempts,
+        removedByDaemon: true,
+        stillExists: false,
+      };
+    }
+
+    if (inspectRes.status === 0) {
+      lastSeenPresent = true;
+      const containerStatus = inspectRes.stdout.trim().toLowerCase();
+      if (containerStatus === "removing") {
+        lastError = `容器 ${containerName} 正在移除中 (status=removing)`;
+        const waitLeft = deadline - Date.now();
+        if (attempts < maxAttempts && waitLeft > 20) {
+          await sleepMs(Math.min(retryDelayMs, waitLeft));
+        }
+        continue;
+      }
+    } else {
+      lastSeenPresent = true;
+      lastError =
+        inspectRes.error ||
+        inspectRes.stderr.trim() ||
+        `docker container inspect 异常 (exit=${inspectRes.status})`;
+    }
+
+    const rmRemaining = deadline - Date.now();
+    if (rmRemaining <= 40) break;
+
+    const rmRes = await runDockerCommandBounded(
+      dockerBin,
+      ["rm", "-f", containerName],
+      Math.min(perAttemptTimeoutMs, rmRemaining)
+    );
+
+    if (rmRes.status === 0) {
+      lastError = "";
+      continue;
+    }
+
+    if (
+      rmRes.status !== null &&
+      !rmRes.timedOut &&
+      !rmRes.error &&
+      isDockerNoSuchContainerOutput(rmRes.stderr, rmRes.stdout)
+    ) {
+      lastSeenPresent = false;
+      lastError = "";
+      if (
+        lateCreationRecheckMs > 0 &&
+        !recheckedAfterMissing &&
+        attempts < maxAttempts &&
+        deadline - Date.now() > 40
+      ) {
+        recheckedAfterMissing = true;
+        await sleepMs(Math.min(lateCreationRecheckMs, Math.max(0, deadline - Date.now())));
+      }
+      continue;
+    }
+
+    lastSeenPresent = true;
+    if (isDockerRemovalInProgressOutput(rmRes.stderr)) {
+      lastError = `容器 ${containerName} 移除正在进行中`;
+    } else {
+      lastError =
+        rmRes.error ||
+        rmRes.stderr.trim() ||
+        `docker rm -f 失败 (exit=${rmRes.status})`;
+    }
+
+    const afterRmRemaining = deadline - Date.now();
+    if (attempts < maxAttempts && afterRmRemaining > 20) {
+      await sleepMs(Math.min(retryDelayMs, afterRmRemaining));
+    }
+  }
+
+  // Final bounded verification if deadline still allows or if last action was rm -f without re-inspect
+  if (!lastError && deadline - Date.now() >= 50) {
+    attempts += 1;
+    const finalInspect = await runDockerCommandBounded(
+      dockerBin,
+      ["container", "inspect", "--format", "{{.State.Status}}", containerName],
+      Math.min(perAttemptTimeoutMs, Math.max(50, deadline - Date.now()))
+    );
+    if (
+      finalInspect.status !== null &&
+      finalInspect.status !== 0 &&
+      !finalInspect.timedOut &&
+      !finalInspect.error &&
+      isDockerNoSuchContainerOutput(finalInspect.stderr, finalInspect.stdout)
+    ) {
+      return {
+        ok: true,
+        containerName,
+        attempts,
+        removedByDaemon: true,
+        stillExists: false,
+      };
+    }
+    lastSeenPresent = true;
+    lastError =
+      finalInspect.error ||
+      finalInspect.stderr.trim() ||
+      (finalInspect.status === 0
+        ? `容器仍存在 (status=${finalInspect.stdout.trim() || "unknown"})`
+        : `docker container inspect 异常 (exit=${finalInspect.status})`);
+  }
+
+  return {
+    ok: false,
+    containerName,
+    attempts,
+    removedByDaemon: false,
+    stillExists: lastSeenPresent,
+    error: `SANDBOX_CONTAINER_CLEANUP_FAILED: 容器 ${containerName} 清理验证失败（尝试 ${attempts} 次）：${
+      lastError || `超出清理总预算 (${totalTimeoutMs}ms)`
+    }`,
+  };
+}
+
 export function forceRemoveDockerContainer(dockerBin: string, containerName?: string): void {
   if (!dockerBin || !containerName || !SAFE_CONTAINER_NAME_RE.test(containerName)) return;
   try {
@@ -450,7 +762,7 @@ export function forceRemoveDockerContainer(dockerBin: string, containerName?: st
       stdio: "ignore",
     });
   } catch {
-    // Best-effort cleanup
+    // Best-effort sync cleanup
   }
 }
 
@@ -458,33 +770,12 @@ export async function forceRemoveDockerContainerAsync(
   dockerBin: string,
   containerName?: string,
   timeoutMs = 1200
-): Promise<void> {
-  if (!dockerBin || !containerName || !SAFE_CONTAINER_NAME_RE.test(containerName)) return;
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    let proc: ChildProcess | undefined;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      try {
-        proc?.kill("SIGKILL");
-      } catch {}
-      finish();
-    }, timeoutMs);
-    try {
-      proc = spawn(dockerBin, ["rm", "-f", containerName], {
-        env: buildDockerClientEnv(),
-        stdio: "ignore",
-      });
-      proc.once("close", finish);
-      proc.once("error", finish);
-    } catch {
-      finish();
-    }
+): Promise<DockerContainerCleanupResult> {
+  return await ensureDockerContainerRemoved(dockerBin, containerName, {
+    totalTimeoutMs: timeoutMs,
+    perAttemptTimeoutMs: Math.min(700, Math.max(150, timeoutMs)),
+    maxAttempts: 4,
+    retryDelayMs: 60,
   });
 }
 
@@ -719,11 +1010,24 @@ export async function shutdownAllSandboxes(
       (entry) => entry.runtime === "docker" && entry.dockerBin && entry.containerName
     );
     if (dockerEntries.length > 0) {
-      await Promise.allSettled(
+      const cleanupResults = await Promise.allSettled(
         dockerEntries.map((entry) =>
-          forceRemoveDockerContainerAsync(entry.dockerBin!, entry.containerName, 1200)
+          ensureDockerContainerRemoved(entry.dockerBin!, entry.containerName, {
+            totalTimeoutMs: 1400,
+            perAttemptTimeoutMs: 550,
+            maxAttempts: 4,
+            retryDelayMs: 60,
+            lateCreationRecheckMs: 80,
+          })
         )
       );
+      for (const r of cleanupResults) {
+        if (r.status === "fulfilled" && !r.value.ok) {
+          console.error("[sandbox-cleanup-error]", r.value.error);
+        } else if (r.status === "rejected") {
+          console.error("[sandbox-cleanup-error]", r.reason);
+        }
+      }
     }
 
     // Step 5: Abort controllers, deregister entries, and remove temp dirs
@@ -1021,6 +1325,7 @@ async function runMonitoredSandboxChild(params: {
     let cleaned = false;
     let childClosed = false;
     let containerForceRemoveNeeded = false;
+    let startupSawContainerOutput = false;
     let escalateTimer: NodeJS.Timeout | undefined;
     let executionTimer: NodeJS.Timeout | undefined;
 
@@ -1038,7 +1343,28 @@ async function runMonitoredSandboxChild(params: {
 
     if (!pid) {
       if (runtime === "docker" && dockerBin && containerName) {
-        forceRemoveDockerContainer(dockerBin, containerName);
+        void ensureDockerContainerRemoved(dockerBin, containerName, {
+          totalTimeoutMs: 1200,
+          perAttemptTimeoutMs: 500,
+          maxAttempts: 3,
+          lateCreationRecheckMs: 80,
+        })
+          .then((cleanupRes) => {
+            if (!cleanupRes.ok) {
+              console.error("[sandbox-cleanup-error]", cleanupRes.error);
+            }
+          })
+          .finally(() => {
+            removeTempDirSyncSafe(tempDir);
+            resolve({
+              success: false,
+              stdout: [],
+              returnValue: "",
+              durationMs: Date.now() - start,
+              error: "沙箱子进程启动失败（未分配有效 PID）。",
+            });
+          });
+        return;
       }
       removeTempDirSyncSafe(tempDir);
       resolve({
@@ -1083,41 +1409,138 @@ async function runMonitoredSandboxChild(params: {
       }
     };
 
-    const cleanupResources = async (removeContainerBeforeResolve: boolean) => {
-      if (cleaned) return;
+    const terminateAndWaitForExit = async (
+      escalateFromSigterm: boolean,
+      graceMs = 120
+    ): Promise<void> => {
+      if (childClosed && !isProcessOrGroupAlive(entry.pid, entry.pgid)) {
+        return;
+      }
+
+      if (escalateFromSigterm) {
+        forceTerminateEntry("SIGTERM");
+        if (!childClosed || isProcessOrGroupAlive(entry.pid, entry.pgid)) {
+          escalateTimer = setTimeout(() => {
+            if (!childClosed || isProcessOrGroupAlive(entry.pid, entry.pgid)) {
+              forceTerminateEntry("SIGKILL");
+            }
+          }, graceMs);
+          try {
+            await waitForChildExit(entry, graceMs + 30);
+          } finally {
+            if (escalateTimer) {
+              clearTimeout(escalateTimer);
+              escalateTimer = undefined;
+            }
+          }
+        }
+      }
+
+      if (!childClosed || isProcessOrGroupAlive(entry.pid, entry.pgid)) {
+        forceTerminateEntry("SIGKILL");
+        await waitForChildExit(entry, 150);
+      }
+    };
+
+    type ResolveCleanupPolicy = {
+      escalateFromSigterm?: boolean;
+      forceKilled?: boolean;
+      urgentAbort?: boolean;
+    };
+
+    const cleanupResources = async (
+      policy: ResolveCleanupPolicy
+    ): Promise<DockerContainerCleanupResult | null> => {
+      if (cleaned) return null;
       cleaned = true;
 
-      if (executionTimer) clearTimeout(executionTimer);
-      if (escalateTimer) clearTimeout(escalateTimer);
+      if (executionTimer) {
+        clearTimeout(executionTimer);
+        executionTimer = undefined;
+      }
 
       if (signal) {
         signal.removeEventListener("abort", onExternalAbort);
       }
       internalController.signal.removeEventListener("abort", onInternalAbort);
 
-      if (!childClosed) {
-        forceTerminateEntry("SIGKILL");
-      }
+      try {
+        if (policy.escalateFromSigterm || policy.forceKilled) {
+          try {
+            child.stdout?.destroy();
+          } catch {}
+          try {
+            child.stderr?.destroy();
+          } catch {}
+          await terminateAndWaitForExit(Boolean(policy.escalateFromSigterm), 120);
+        } else if (!childClosed || isProcessOrGroupAlive(entry.pid, entry.pgid)) {
+          await terminateAndWaitForExit(false, 0);
+        }
 
-      if (
-        runtime === "docker" &&
-        dockerBin &&
-        containerName &&
-        (removeContainerBeforeResolve || containerForceRemoveNeeded)
-      ) {
-        await forceRemoveDockerContainerAsync(dockerBin, containerName, 900);
+        if (runtime === "docker" && dockerBin && containerName) {
+          const isAbnormalTermination =
+            Boolean(policy.escalateFromSigterm) ||
+            Boolean(policy.forceKilled) ||
+            containerForceRemoveNeeded;
+          const lateCreationRecheckMs =
+            isAbnormalTermination && !startupSawContainerOutput
+              ? policy.urgentAbort
+                ? 90
+                : 120
+              : 0;
+          const cleanupResult = await ensureDockerContainerRemoved(dockerBin, containerName, {
+            maxAttempts: policy.urgentAbort ? 4 : 5,
+            totalTimeoutMs: policy.urgentAbort ? 900 : 2500,
+            perAttemptTimeoutMs: policy.urgentAbort ? 350 : 700,
+            retryDelayMs: policy.urgentAbort ? 50 : 75,
+            lateCreationRecheckMs,
+          });
+          if (!cleanupResult.ok) {
+            console.error("[sandbox-cleanup-error]", cleanupResult.error);
+          }
+          return cleanupResult;
+        }
+        return null;
+      } finally {
+        if (escalateTimer) {
+          clearTimeout(escalateTimer);
+          escalateTimer = undefined;
+        }
+        activeSandboxes.delete(sandboxId);
+        removeTempDirSyncSafe(tempDir);
       }
-
-      activeSandboxes.delete(sandboxId);
-      removeTempDirSyncSafe(tempDir);
     };
 
-    const safeResolve = (res: SandboxExecutionResult, removeContainerBeforeResolve = false) => {
+    const safeResolve = (
+      res: SandboxExecutionResult,
+      policy: ResolveCleanupPolicy = {}
+    ) => {
       if (resolved) return;
       resolved = true;
-      void cleanupResources(removeContainerBeforeResolve).finally(() => {
-        resolve(res);
-      });
+      void cleanupResources(policy)
+        .then((cleanupResult) => {
+          if (cleanupResult && !cleanupResult.ok) {
+            const cleanupErr = cleanupResult.error || `容器 ${containerName || ""} 清理失败。`;
+            resolve({
+              ...res,
+              success: false,
+              durationMs: Date.now() - start,
+              error: res.error ? `${res.error} | ${cleanupErr}` : cleanupErr,
+            });
+            return;
+          }
+          resolve(res);
+        })
+        .catch((cleanupErr) => {
+          const msg =
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+          resolve({
+            ...res,
+            success: false,
+            durationMs: Date.now() - start,
+            error: res.error ? `${res.error} | ${msg}` : msg,
+          });
+        });
     };
 
     const onExternalAbort = () => {
@@ -1139,7 +1562,7 @@ async function runMonitoredSandboxChild(params: {
             ? "服务正在关闭，沙箱进程已终止。"
             : "沙箱任务已被用户主动取消强杀。",
         },
-        true
+        { forceKilled: true, urgentAbort: true }
       );
     };
     internalController.signal.addEventListener("abort", onInternalAbort, { once: true });
@@ -1156,7 +1579,7 @@ async function runMonitoredSandboxChild(params: {
             ? "服务正在关闭，沙箱进程已终止。"
             : "沙箱任务已被用户主动取消强杀。",
         },
-        true
+        { forceKilled: true, urgentAbort: true }
       );
       return;
     }
@@ -1167,6 +1590,8 @@ async function runMonitoredSandboxChild(params: {
     let stderrBytes = 0;
 
     child.stdout?.on("data", (chunk: Buffer) => {
+      startupSawContainerOutput = true;
+      if (resolved) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       stdoutBytes += buf.byteLength;
       if (stdoutBytes > MAX_STDOUT_BYTES) {
@@ -1181,7 +1606,7 @@ async function runMonitoredSandboxChild(params: {
             durationMs: Date.now() - start,
             error: `沙箱标准输出 (stdout) 超出最大缓冲区限制（${MAX_STDOUT_BYTES} 字节），已安全终止。`,
           },
-          true
+          { forceKilled: true }
         );
         return;
       }
@@ -1189,6 +1614,8 @@ async function runMonitoredSandboxChild(params: {
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
+      startupSawContainerOutput = true;
+      if (resolved) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       stderrBytes += buf.byteLength;
       if (stderrBytes > MAX_STDERR_BYTES) {
@@ -1203,7 +1630,7 @@ async function runMonitoredSandboxChild(params: {
             durationMs: Date.now() - start,
             error: `沙箱标准错误 (stderr) 超出最大缓冲区限制（${MAX_STDERR_BYTES} 字节），已安全终止。`,
           },
-          true
+          { forceKilled: true }
         );
         return;
       }
@@ -1211,10 +1638,6 @@ async function runMonitoredSandboxChild(params: {
     });
 
     executionTimer = setTimeout(() => {
-      forceTerminateEntry("SIGTERM");
-      escalateTimer = setTimeout(() => {
-        forceTerminateEntry("SIGKILL");
-      }, 120);
       safeResolve(
         {
           success: false,
@@ -1223,12 +1646,16 @@ async function runMonitoredSandboxChild(params: {
           durationMs: Date.now() - start,
           error: `脚本执行超时（超过 ${EXECUTION_TIMEOUT_MS}ms）。`,
         },
-        true
+        { escalateFromSigterm: true, forceKilled: true }
       );
     }, EXECUTION_TIMEOUT_MS);
 
     child.on("close", (codeSign) => {
       childClosed = true;
+      if (escalateTimer) {
+        clearTimeout(escalateTimer);
+        escalateTimer = undefined;
+      }
       removeTempDirSyncSafe(tempDir);
 
       const durationMs = Date.now() - start;
@@ -1244,34 +1671,40 @@ async function runMonitoredSandboxChild(params: {
             durationMs,
             error: stderrData.trim().slice(0, 1000) || `沙箱进程异常退出（退出码：${codeSign}）。`,
           },
-          runtime === "docker"
+          { forceKilled: runtime === "docker" }
         );
         return;
       }
 
       if (codeSign === 0 && !stdoutData.trim()) {
-        safeResolve({
-          success: false,
-          stdout: [],
-          returnValue: "",
-          durationMs,
-          error:
-            stderrData.trim().slice(0, 1000) ||
-            "沙箱脚本未返回结果（可能存在永不完成的异步 Promise），已安全退出。",
-        });
+        safeResolve(
+          {
+            success: false,
+            stdout: [],
+            returnValue: "",
+            durationMs,
+            error:
+              stderrData.trim().slice(0, 1000) ||
+              "沙箱脚本未返回结果（可能存在永不完成的异步 Promise），已安全退出。",
+          },
+          { forceKilled: runtime === "docker" }
+        );
         return;
       }
 
       try {
         const parsed = JSON.parse(stdoutData.trim());
         const returnValue = String(parsed.returnValue ?? "").slice(0, MAX_OUTPUT_CHARS);
-        safeResolve({
-          success: Boolean(parsed.success),
-          stdout: Array.isArray(parsed.stdout) ? parsed.stdout.map(String) : [],
-          returnValue,
-          durationMs,
-          error: parsed.error ? String(parsed.error) : undefined,
-        });
+        safeResolve(
+          {
+            success: Boolean(parsed.success),
+            stdout: Array.isArray(parsed.stdout) ? parsed.stdout.map(String) : [],
+            returnValue,
+            durationMs,
+            error: parsed.error ? String(parsed.error) : undefined,
+          },
+          { forceKilled: false }
+        );
       } catch {
         safeResolve(
           {
@@ -1281,13 +1714,17 @@ async function runMonitoredSandboxChild(params: {
             durationMs,
             error: stderrData.trim().slice(0, 1000) || "沙箱返回了无法解析的响应数据。",
           },
-          runtime === "docker"
+          { forceKilled: runtime === "docker" }
         );
       }
     });
 
     child.on("error", (err) => {
       childClosed = true;
+      if (escalateTimer) {
+        clearTimeout(escalateTimer);
+        escalateTimer = undefined;
+      }
       safeResolve(
         {
           success: false,
@@ -1296,7 +1733,7 @@ async function runMonitoredSandboxChild(params: {
           durationMs: Date.now() - start,
           error: err.message,
         },
-        runtime === "docker"
+        { forceKilled: runtime === "docker" }
       );
     });
   });
