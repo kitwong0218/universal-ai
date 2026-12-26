@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export type SandboxRuntime = "docker" | "node_permission";
+
 export interface SandboxExecutionResult {
   success: boolean;
   stdout: string[];
@@ -14,10 +16,13 @@ export interface SandboxExecutionResult {
 
 export interface ActiveSandboxEntry {
   sandboxId: string;
+  runtime: SandboxRuntime;
   child: ChildProcess;
   pid: number;
   pgid: number | null;
   tempDir: string;
+  containerName?: string;
+  dockerBin?: string;
   controller: AbortController;
   startedAt: number;
   terminated: boolean;
@@ -31,12 +36,24 @@ export const EXECUTION_TIMEOUT_MS = 3000;
 export const MAX_CONCURRENT_SANDBOX = 8;
 export const SHUTDOWN_GRACE_MS = 400;
 
+export const DEFAULT_SANDBOX_DOCKER_IMAGE = "universal-ai-sandbox:latest";
+export const DEFAULT_SANDBOX_DOCKER_CPUS = "0.5";
+export const DEFAULT_SANDBOX_DOCKER_MEMORY = "128m";
+export const DEFAULT_SANDBOX_DOCKER_PIDS_LIMIT = 32;
+export const DEFAULT_SANDBOX_SECCOMP_PROFILE = path.resolve(
+  process.cwd(),
+  "deploy",
+  "sandbox",
+  "seccomp-profile.json"
+);
+
 export const activeSandboxes = new Map<string, ActiveSandboxEntry>();
 
 let shuttingDown = false;
 let shutdownPromise: Promise<void> | null = null;
 let signalHooksInstalled = false;
 let autoExitOnSignal = true;
+let warnedDevNodePermissionDefault = false;
 
 export function getActiveSandboxCount(): number {
   return activeSandboxes.size;
@@ -64,6 +81,411 @@ export function validateSandboxCode(code: string): string | null {
     if (rule.re.test(code)) return rule.label;
   }
   return null;
+}
+
+export function resolveSandboxRuntime(options?: {
+  runtimeEnv?: string;
+  isProduction?: boolean;
+}): SandboxRuntime {
+  const raw = (options?.runtimeEnv ?? process.env.SANDBOX_RUNTIME ?? "").trim().toLowerCase();
+  const isProduction = options?.isProduction ?? process.env.NODE_ENV === "production";
+
+  if (raw === "docker") {
+    return "docker";
+  }
+
+  if (raw === "node_permission") {
+    if (isProduction) {
+      throw new Error(
+        "SANDBOX_DOCKER_REQUIRED: 生产环境禁止将 SANDBOX_RUNTIME 降级为 node_permission，必须使用 Docker / cgroups v2 / seccomp 容器隔离（fail-closed）。"
+      );
+    }
+    return "node_permission";
+  }
+
+  if (raw !== "") {
+    throw new Error(
+      `SANDBOX_RUNTIME_INVALID: 不支持的 SANDBOX_RUNTIME="${raw}"（仅允许 "docker" 或非生产环境 "node_permission"，已 fail-closed）。`
+    );
+  }
+
+  if (isProduction) {
+    return "docker";
+  }
+
+  if (!warnedDevNodePermissionDefault) {
+    warnedDevNodePermissionDefault = true;
+    console.warn(
+      "[sandbox] 非生产环境未显式设置 SANDBOX_RUNTIME，默认使用第一层 Node.js --permission + VM 隔离；生产环境默认强制 Docker 容器隔离。"
+    );
+  }
+  return "node_permission";
+}
+
+export interface DockerSandboxConfig {
+  dockerBin: string;
+  image: string;
+  seccompProfilePath: string;
+  cpus: string;
+  memory: string;
+  pidsLimit: number;
+}
+
+export interface DockerSandboxConfigOverrides {
+  dockerBin?: string;
+  image?: string;
+  seccompProfilePath?: string;
+  cpus?: string;
+  memory?: string;
+  pidsLimit?: number | string;
+}
+
+const SAFE_CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,62}$/;
+const SAFE_DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._\/:@-]{0,254}$/;
+const SAFE_CPUS_RE = /^\d+(?:\.\d+)?$/;
+const SAFE_MEMORY_RE = /^\d+[kmgKMG]?$/;
+
+export function getDockerSandboxConfig(
+  overrides?: DockerSandboxConfigOverrides
+): DockerSandboxConfig {
+  const dockerBin = (overrides?.dockerBin ?? process.env.SANDBOX_DOCKER_BIN ?? "docker").trim();
+  if (!dockerBin || dockerBin.startsWith("-") || /[\0\r\n]/.test(dockerBin)) {
+    throw new Error("SANDBOX_DOCKER_CONFIG_INVALID: SANDBOX_DOCKER_BIN 配置非法（fail-closed）。");
+  }
+
+  const image = (
+    overrides?.image ??
+    process.env.SANDBOX_DOCKER_IMAGE ??
+    DEFAULT_SANDBOX_DOCKER_IMAGE
+  ).trim();
+  if (!SAFE_DOCKER_IMAGE_RE.test(image)) {
+    throw new Error(
+      `SANDBOX_DOCKER_CONFIG_INVALID: SANDBOX_DOCKER_IMAGE="${image}" 包含非法字符（fail-closed）。`
+    );
+  }
+
+  const rawSeccomp = (
+    overrides?.seccompProfilePath ??
+    process.env.SANDBOX_SECCOMP_PROFILE ??
+    DEFAULT_SANDBOX_SECCOMP_PROFILE
+  ).trim();
+  if (!rawSeccomp || /[,\r\n\0]/.test(rawSeccomp)) {
+    throw new Error(
+      "SANDBOX_SECCOMP_INVALID: SANDBOX_SECCOMP_PROFILE 路径为空或包含非法分隔符（逗号或控制字符），已 fail-closed。"
+    );
+  }
+  const seccompProfilePath = path.resolve(rawSeccomp);
+  if (/[,\r\n\0]/.test(seccompProfilePath)) {
+    throw new Error(
+      "SANDBOX_SECCOMP_INVALID: 解析后的 seccomp 路径包含非法分隔符，已 fail-closed。"
+    );
+  }
+
+  const cpus = (overrides?.cpus ?? process.env.SANDBOX_DOCKER_CPUS ?? DEFAULT_SANDBOX_DOCKER_CPUS).trim();
+  const cpusNum = Number(cpus);
+  if (!SAFE_CPUS_RE.test(cpus) || !Number.isFinite(cpusNum) || cpusNum <= 0 || cpusNum > 4) {
+    throw new Error(
+      `SANDBOX_DOCKER_CONFIG_INVALID: SANDBOX_DOCKER_CPUS="${cpus}" 超出安全范围 (0 < cpus <= 4)。`
+    );
+  }
+
+  const memory = (
+    overrides?.memory ??
+    process.env.SANDBOX_DOCKER_MEMORY ??
+    DEFAULT_SANDBOX_DOCKER_MEMORY
+  ).trim();
+  if (!SAFE_MEMORY_RE.test(memory)) {
+    throw new Error(
+      `SANDBOX_DOCKER_CONFIG_INVALID: SANDBOX_DOCKER_MEMORY="${memory}" 格式非法。`
+    );
+  }
+
+  const rawPids =
+    overrides?.pidsLimit ??
+    process.env.SANDBOX_DOCKER_PIDS_LIMIT ??
+    DEFAULT_SANDBOX_DOCKER_PIDS_LIMIT;
+  const pidsLimit = Number(rawPids);
+  if (!Number.isInteger(pidsLimit) || pidsLimit < 8 || pidsLimit > 256) {
+    throw new Error(
+      `SANDBOX_DOCKER_CONFIG_INVALID: SANDBOX_DOCKER_PIDS_LIMIT="${String(rawPids)}" 必须为 8..256 的整数。`
+    );
+  }
+
+  return {
+    dockerBin,
+    image,
+    seccompProfilePath,
+    cpus,
+    memory,
+    pidsLimit,
+  };
+}
+
+export function validateSeccompProfileFile(seccompProfilePath: string): void {
+  if (!seccompProfilePath || /[,\r\n\0]/.test(seccompProfilePath)) {
+    throw new Error("SANDBOX_SECCOMP_INVALID: seccomp profile 路径非法。");
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(seccompProfilePath);
+  } catch (err) {
+    throw new Error(
+      `SANDBOX_DOCKER_UNAVAILABLE: seccomp 配置文件不可读取 (${seccompProfilePath}): ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(
+      `SANDBOX_SECCOMP_INVALID: seccomp 配置文件必须为普通文件（禁止符号链接）: ${seccompProfilePath}`
+    );
+  }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(fs.readFileSync(seccompProfilePath, "utf-8"));
+  } catch (err) {
+    throw new Error(
+      `SANDBOX_SECCOMP_INVALID: seccomp 配置文件 JSON 解析失败: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    parsed.defaultAction !== "SCMP_ACT_ERRNO" ||
+    !Array.isArray(parsed.syscalls) ||
+    parsed.syscalls.length === 0
+  ) {
+    throw new Error(
+      "SANDBOX_SECCOMP_INVALID: seccomp 配置必须采用 SCMP_ACT_ERRNO 默认拒绝白名单模型且包含有效 syscalls 规则。"
+    );
+  }
+}
+
+export interface DockerRunArgsInput {
+  containerName: string;
+  image: string;
+  seccompProfilePath: string;
+  cpus: string;
+  memory: string;
+  pidsLimit: number;
+  validateSeccompExists?: boolean;
+}
+
+export function buildDockerRunArgs(input: DockerRunArgsInput): string[] {
+  if (!SAFE_CONTAINER_NAME_RE.test(input.containerName)) {
+    throw new Error(
+      `SANDBOX_DOCKER_CONFIG_INVALID: 容器名称 "${input.containerName}" 非法。`
+    );
+  }
+  if (!SAFE_DOCKER_IMAGE_RE.test(input.image)) {
+    throw new Error(`SANDBOX_DOCKER_CONFIG_INVALID: 镜像名称 "${input.image}" 非法。`);
+  }
+  if (!input.seccompProfilePath || /[,\r\n\0]/.test(input.seccompProfilePath)) {
+    throw new Error("SANDBOX_SECCOMP_INVALID: seccomp 路径包含非法字符（fail-closed）。");
+  }
+  if (input.validateSeccompExists !== false) {
+    validateSeccompProfileFile(input.seccompProfilePath);
+  }
+  const cpusNum = Number(input.cpus);
+  if (!SAFE_CPUS_RE.test(input.cpus) || !Number.isFinite(cpusNum) || cpusNum <= 0 || cpusNum > 4) {
+    throw new Error(`SANDBOX_DOCKER_CONFIG_INVALID: cpus="${input.cpus}" 非法。`);
+  }
+  if (!SAFE_MEMORY_RE.test(input.memory)) {
+    throw new Error(`SANDBOX_DOCKER_CONFIG_INVALID: memory="${input.memory}" 非法。`);
+  }
+  if (!Number.isInteger(input.pidsLimit) || input.pidsLimit < 8 || input.pidsLimit > 256) {
+    throw new Error(`SANDBOX_DOCKER_CONFIG_INVALID: pidsLimit=${input.pidsLimit} 非法。`);
+  }
+
+  return [
+    "run",
+    "--rm",
+    "--init",
+    "-i",
+    "--name",
+    input.containerName,
+    "--label",
+    "uai.sandbox.managed=true",
+    "--read-only",
+    "--network=none",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--security-opt",
+    `seccomp=${input.seccompProfilePath}`,
+    "--user=65532:65532",
+    `--cpus=${input.cpus}`,
+    `--memory=${input.memory}`,
+    `--memory-swap=${input.memory}`,
+    `--pids-limit=${String(input.pidsLimit)}`,
+    "--ulimit",
+    "nofile=64:64",
+    "--ulimit",
+    "fsize=0:0",
+    input.image,
+  ];
+}
+
+const SAFE_DOCKER_CLIENT_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "DOCKER_HOST",
+  "DOCKER_CONTEXT",
+  "DOCKER_CONFIG",
+  "DOCKER_TLS_VERIFY",
+  "DOCKER_CERT_PATH",
+  "XDG_RUNTIME_DIR",
+];
+
+export function buildDockerClientEnv(): NodeJS.ProcessEnv {
+  const env: Record<string, string> = Object.create(null);
+  for (const key of SAFE_DOCKER_CLIENT_ENV_KEYS) {
+    const val = process.env[key];
+    if (typeof val === "string" && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  return env as NodeJS.ProcessEnv;
+}
+
+export interface DockerProbeResult {
+  ok: boolean;
+  error?: string;
+  imageId?: string;
+  config?: DockerSandboxConfig;
+}
+
+export function probeDockerSandbox(overrides?: DockerSandboxConfigOverrides): DockerProbeResult {
+  let cfg: DockerSandboxConfig;
+  try {
+    cfg = getDockerSandboxConfig(overrides);
+    validateSeccompProfileFile(cfg.seccompProfilePath);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const clientEnv = buildDockerClientEnv();
+
+  let versionProbe: ReturnType<typeof spawnSync>;
+  try {
+    versionProbe = spawnSync(cfg.dockerBin, ["--version"], {
+      env: clientEnv,
+      timeout: 1500,
+      encoding: "utf-8",
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: `SANDBOX_DOCKER_UNAVAILABLE: Docker CLI (${cfg.dockerBin}) 无法执行（fail-closed）：${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      config: cfg,
+    };
+  }
+
+  if (versionProbe.error || versionProbe.status !== 0) {
+    return {
+      ok: false,
+      error: `SANDBOX_DOCKER_UNAVAILABLE: 未检测到可用 Docker CLI (${cfg.dockerBin})，已按安全策略拒绝执行（fail-closed）：${
+        versionProbe.error?.message || String(versionProbe.stderr || "").trim() || `exit=${versionProbe.status}`
+      }`,
+      config: cfg,
+    };
+  }
+
+  let inspectProbe: ReturnType<typeof spawnSync>;
+  try {
+    inspectProbe = spawnSync(
+      cfg.dockerBin,
+      ["image", "inspect", cfg.image, "--format", "{{.Id}}"],
+      {
+        env: clientEnv,
+        timeout: 2000,
+        encoding: "utf-8",
+      }
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      error: `SANDBOX_DOCKER_UNAVAILABLE: 无法探测 Docker daemon 或沙箱镜像 ${cfg.image}（fail-closed）：${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      config: cfg,
+    };
+  }
+
+  const imageId = String(inspectProbe.stdout || "").trim();
+  if (inspectProbe.error || inspectProbe.status !== 0 || !imageId) {
+    const detail =
+      inspectProbe.error?.message ||
+      String(inspectProbe.stderr || "").trim() ||
+      `exit=${inspectProbe.status}`;
+    return {
+      ok: false,
+      error: `SANDBOX_DOCKER_UNAVAILABLE: Docker daemon 不可达或本地缺少受控沙箱镜像 "${cfg.image}"，已拒绝执行（fail-closed）：${detail}`,
+      config: cfg,
+    };
+  }
+
+  return {
+    ok: true,
+    imageId,
+    config: cfg,
+  };
+}
+
+export function forceRemoveDockerContainer(dockerBin: string, containerName?: string): void {
+  if (!dockerBin || !containerName || !SAFE_CONTAINER_NAME_RE.test(containerName)) return;
+  try {
+    spawnSync(dockerBin, ["rm", "-f", containerName], {
+      env: buildDockerClientEnv(),
+      timeout: 2500,
+      stdio: "ignore",
+    });
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+export async function forceRemoveDockerContainerAsync(
+  dockerBin: string,
+  containerName?: string,
+  timeoutMs = 1200
+): Promise<void> {
+  if (!dockerBin || !containerName || !SAFE_CONTAINER_NAME_RE.test(containerName)) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let proc: ChildProcess | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        proc?.kill("SIGKILL");
+      } catch {}
+      finish();
+    }, timeoutMs);
+    try {
+      proc = spawn(dockerBin, ["rm", "-f", containerName], {
+        env: buildDockerClientEnv(),
+        stdio: "ignore",
+      });
+      proc.once("close", finish);
+      proc.once("error", finish);
+    } catch {
+      finish();
+    }
+  });
 }
 
 let cachedPermissionFlag: string | null | undefined;
@@ -246,10 +668,9 @@ async function waitForChildExit(entry: ActiveSandboxEntry, timeoutMs: number): P
 /**
  * Gracefully shuts down all active sandboxes:
  * 1. Marks shuttingDown=true so new tasks are rejected immediately.
- * 2. Aborts all active task controllers.
- * 3. Sends SIGTERM to every active sandbox process group.
- * 4. Waits up to graceWaitMs for clean exit; force-kills (SIGKILL) any survivors.
- * 5. Cleans up every temporary directory safely even if an individual step throws.
+ * 2. Sends SIGTERM to every active sandbox process group.
+ * 3. Waits up to graceWaitMs for clean exit; force-kills (SIGKILL) any survivors.
+ * 4. Removes any active Docker containers and cleans up every temporary directory safely.
  */
 export async function shutdownAllSandboxes(
   _reason = "服务正在关闭",
@@ -293,7 +714,19 @@ export async function shutdownAllSandboxes(
       await Promise.allSettled(survivors.map((entry) => waitForChildExit(entry, 150)));
     }
 
-    // Step 4: Abort any unresolved controllers, clean up every temp directory, and deregister all entries safely
+    // Step 4: Force-remove any Docker containers associated with running entries
+    const dockerEntries = entries.filter(
+      (entry) => entry.runtime === "docker" && entry.dockerBin && entry.containerName
+    );
+    if (dockerEntries.length > 0) {
+      await Promise.allSettled(
+        dockerEntries.map((entry) =>
+          forceRemoveDockerContainerAsync(entry.dockerBin!, entry.containerName, 1200)
+        )
+      );
+    }
+
+    // Step 5: Abort controllers, deregister entries, and remove temp dirs
     for (const entry of entries) {
       try {
         entry.controller.abort();
@@ -316,11 +749,6 @@ export async function shutdownAllSandboxes(
   }
 }
 
-/**
- * Installs single process-level SIGTERM / SIGINT hooks (never per-task).
- * When hosted inside server.ts, server.ts disables autoExit so HTTP server, workflows,
- * and sandboxes shut down in one coordinated sequence before process.exit(0).
- */
 export function configureSandboxShutdownHooks(options?: { autoExit?: boolean }): void {
   if (typeof options?.autoExit === "boolean") {
     autoExitOnSignal = options.autoExit;
@@ -339,119 +767,11 @@ export function configureSandboxShutdownHooks(options?: { autoExit?: boolean }):
   process.once("SIGINT", () => onSignal("SIGINT"));
 }
 
-// Install once on module load for standalone runners; server.ts calls configureSandboxShutdownHooks({ autoExit: false })
 configureSandboxShutdownHooks();
 
-export async function executeInSandbox(
-  code: string,
-  signal?: AbortSignal
-): Promise<SandboxExecutionResult> {
-  const start = Date.now();
-
-  if (shuttingDown) {
-    return {
-      success: false,
-      stdout: [],
-      returnValue: "",
-      durationMs: 0,
-      error: "服务正在关闭，已停止接收新的沙箱执行任务。",
-    };
-  }
-
-  if (signal?.aborted) {
-    return {
-      success: false,
-      stdout: [],
-      returnValue: "",
-      durationMs: 0,
-      error: "任务已被取消，未启动沙箱进程。",
-    };
-  }
-
-  if (typeof code !== "string" || code.trim().length === 0) {
-    return {
-      success: false,
-      stdout: [],
-      returnValue: "",
-      durationMs: 0,
-      error: "代码内容不能为空。",
-    };
-  }
-  if (code.length > MAX_CODE_LENGTH) {
-    return {
-      success: false,
-      stdout: [],
-      returnValue: "",
-      durationMs: 0,
-      error: `代码长度超出限制（最多 ${MAX_CODE_LENGTH} 字符）。`,
-    };
-  }
-
-  if (activeSandboxes.size >= MAX_CONCURRENT_SANDBOX) {
-    return {
-      success: false,
-      stdout: [],
-      returnValue: "",
-      durationMs: 0,
-      error: `当前沙箱并发执行任务过多（已达上限 ${MAX_CONCURRENT_SANDBOX}），请稍后重试。`,
-    };
-  }
-
-  const forbiddenPattern = validateSandboxCode(code);
-  if (forbiddenPattern) {
-    return {
-      success: false,
-      stdout: [],
-      returnValue: "",
-      durationMs: 0,
-      error: `沙箱安全拦截：禁止在沙箱代码中使用 ${forbiddenPattern}。`,
-    };
-  }
-
-  // Create temporary directory with restrictive permissions (0o700)
-  let tempDir = "";
-  try {
-    tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "uai-sandbox-"));
-    if (shuttingDown || signal?.aborted) {
-      removeTempDirSyncSafe(tempDir);
-      return {
-        success: false,
-        stdout: [],
-        returnValue: "",
-        durationMs: Date.now() - start,
-        error: shuttingDown
-          ? "服务正在关闭，未启动沙箱进程。"
-          : "任务在准备阶段已被取消，未启动沙箱进程。",
-      };
-    }
-
-    await fs.promises.chmod(tempDir, 0o700);
-    if (shuttingDown || signal?.aborted) {
-      removeTempDirSyncSafe(tempDir);
-      return {
-        success: false,
-        stdout: [],
-        returnValue: "",
-        durationMs: Date.now() - start,
-        error: shuttingDown
-          ? "服务正在关闭，未启动沙箱进程。"
-          : "任务在准备阶段已被取消，未启动沙箱进程。",
-      };
-    }
-  } catch (err) {
-    removeTempDirSyncSafe(tempDir);
-    return {
-      success: false,
-      stdout: [],
-      returnValue: "",
-      durationMs: Date.now() - start,
-      error: `创建沙箱临时目录失败：${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
-  const scriptPath = path.join(tempDir, "exec.js");
+function buildNodePermissionRunnerScript(code: string): string {
   const serializedUserCode = JSON.stringify(code);
-  const runnerContent = `
+  return `
 "use strict";
 const __vm = require("node:vm");
 const { isPromise: __isPromise } = require("node:util").types;
@@ -483,7 +803,6 @@ globalThis.clearImmediate = undefined;
 globalThis.queueMicrotask = undefined;
 globalThis.global = undefined;
 
-// Zero host functions or host objects are injected into __sandboxEnv.
 const __sandboxEnv = Object.create(null);
 
 const __ctx = __vm.createContext(__sandboxEnv, {
@@ -491,8 +810,6 @@ const __ctx = __vm.createContext(__sandboxEnv, {
   codeGeneration: { strings: false, wasm: false },
 });
 
-// Bootstrap pure VM-realm console (data-only channel) and freeze prototypes inside the VM.
-// Returned helper handle stays strictly private in the host runner closure (never on globalThis).
 const __vmBootstrap = __vm.runInContext(\`
   "use strict";
   (function() {
@@ -554,8 +871,6 @@ const __vmBootstrap = __vm.runInContext(\`
     const _blockedFn = function() {
       throw new Error("Dynamic code generation via Function constructor is disabled in sandbox.");
     };
-    // Preserve native Function.prototype so legitimate call/apply/bind and instanceof Function work
-    // without re-enabling dynamic code generation or exposing any host-realm constructor.
     try {
       _defineProperty(_blockedFn, "prototype", {
         value: _nativeFunctionProto,
@@ -653,7 +968,6 @@ const __writeEnvelope = (ok, valOrErr) => {
 
 let __userScript;
 try {
-  // Compile separately so SyntaxError never runs user code and preserves stderr overflow behavior
   __userScript = new __vm.Script(__wrappedScript, { filename: "sandbox-user.js" });
 } catch (err) {
   const errMsg = err && err.message ? String(err.message) : String(err);
@@ -672,7 +986,6 @@ if (__userScript) {
   try {
     __vmResult = __userScript.runInContext(__ctx, { timeout: ${EXECUTION_TIMEOUT_MS}, breakOnSigint: true });
     if (__isPromise(__vmResult)) {
-      // Use HOST-realm Promise.prototype.then directly so user code cannot hijack .then callbacks
       __hostPromiseThen.call(
         __vmResult,
         (res) => __writeEnvelope(true, res),
@@ -686,6 +999,528 @@ if (__userScript) {
   }
 }
 `;
+}
+
+async function runMonitoredSandboxChild(params: {
+  runtime: SandboxRuntime;
+  execFile: string;
+  execArgs: string[];
+  execEnv: NodeJS.ProcessEnv;
+  stdinPayload?: string;
+  tempDir: string;
+  containerName?: string;
+  dockerBin?: string;
+  start: number;
+  signal?: AbortSignal;
+}): Promise<SandboxExecutionResult> {
+  const { runtime, execFile, execArgs, execEnv, stdinPayload, tempDir, containerName, dockerBin, start, signal } =
+    params;
+
+  return await new Promise<SandboxExecutionResult>((resolve) => {
+    let resolved = false;
+    let cleaned = false;
+    let childClosed = false;
+    let containerForceRemoveNeeded = false;
+    let escalateTimer: NodeJS.Timeout | undefined;
+    let executionTimer: NodeJS.Timeout | undefined;
+
+    const sandboxId = crypto.randomUUID();
+    const internalController = new AbortController();
+
+    const child = spawn(execFile, execArgs, {
+      stdio: [stdinPayload !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+      env: execEnv,
+      detached: process.platform !== "win32",
+    });
+
+    const pid = child.pid ?? 0;
+    const pgid = process.platform !== "win32" && pid > 0 ? pid : null;
+
+    if (!pid) {
+      if (runtime === "docker" && dockerBin && containerName) {
+        forceRemoveDockerContainer(dockerBin, containerName);
+      }
+      removeTempDirSyncSafe(tempDir);
+      resolve({
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error: "沙箱子进程启动失败（未分配有效 PID）。",
+      });
+      return;
+    }
+
+    const entry: ActiveSandboxEntry = {
+      sandboxId,
+      runtime,
+      child,
+      pid,
+      pgid,
+      tempDir,
+      containerName,
+      dockerBin,
+      controller: internalController,
+      startedAt: start,
+      terminated: false,
+    };
+    activeSandboxes.set(sandboxId, entry);
+
+    if (stdinPayload !== undefined && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE when container exits early
+      });
+      child.stdin.end(stdinPayload, "utf-8");
+    }
+
+    const forceTerminateEntry = (sig: "SIGTERM" | "SIGKILL") => {
+      if (runtime === "docker") {
+        containerForceRemoveNeeded = true;
+      }
+      if (!childClosed || isProcessOrGroupAlive(entry.pid, entry.pgid)) {
+        entry.terminated = true;
+        terminateProcessGroup(entry.pid, entry.pgid, sig);
+      }
+    };
+
+    const cleanupResources = async (removeContainerBeforeResolve: boolean) => {
+      if (cleaned) return;
+      cleaned = true;
+
+      if (executionTimer) clearTimeout(executionTimer);
+      if (escalateTimer) clearTimeout(escalateTimer);
+
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+      internalController.signal.removeEventListener("abort", onInternalAbort);
+
+      if (!childClosed) {
+        forceTerminateEntry("SIGKILL");
+      }
+
+      if (
+        runtime === "docker" &&
+        dockerBin &&
+        containerName &&
+        (removeContainerBeforeResolve || containerForceRemoveNeeded)
+      ) {
+        await forceRemoveDockerContainerAsync(dockerBin, containerName, 900);
+      }
+
+      activeSandboxes.delete(sandboxId);
+      removeTempDirSyncSafe(tempDir);
+    };
+
+    const safeResolve = (res: SandboxExecutionResult, removeContainerBeforeResolve = false) => {
+      if (resolved) return;
+      resolved = true;
+      void cleanupResources(removeContainerBeforeResolve).finally(() => {
+        resolve(res);
+      });
+    };
+
+    const onExternalAbort = () => {
+      internalController.abort();
+    };
+    if (signal) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const onInternalAbort = () => {
+      forceTerminateEntry("SIGKILL");
+      safeResolve(
+        {
+          success: false,
+          stdout: [],
+          returnValue: "",
+          durationMs: Date.now() - start,
+          error: shuttingDown
+            ? "服务正在关闭，沙箱进程已终止。"
+            : "沙箱任务已被用户主动取消强杀。",
+        },
+        true
+      );
+    };
+    internalController.signal.addEventListener("abort", onInternalAbort, { once: true });
+
+    if (shuttingDown || signal?.aborted) {
+      forceTerminateEntry("SIGKILL");
+      safeResolve(
+        {
+          success: false,
+          stdout: [],
+          returnValue: "",
+          durationMs: Date.now() - start,
+          error: shuttingDown
+            ? "服务正在关闭，沙箱进程已终止。"
+            : "沙箱任务已被用户主动取消强杀。",
+        },
+        true
+      );
+      return;
+    }
+
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.byteLength;
+      if (stdoutBytes > MAX_STDOUT_BYTES) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        forceTerminateEntry("SIGKILL");
+        safeResolve(
+          {
+            success: false,
+            stdout: [],
+            returnValue: "",
+            durationMs: Date.now() - start,
+            error: `沙箱标准输出 (stdout) 超出最大缓冲区限制（${MAX_STDOUT_BYTES} 字节），已安全终止。`,
+          },
+          true
+        );
+        return;
+      }
+      stdoutChunks.push(buf);
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stderrBytes += buf.byteLength;
+      if (stderrBytes > MAX_STDERR_BYTES) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        forceTerminateEntry("SIGKILL");
+        safeResolve(
+          {
+            success: false,
+            stdout: [],
+            returnValue: "",
+            durationMs: Date.now() - start,
+            error: `沙箱标准错误 (stderr) 超出最大缓冲区限制（${MAX_STDERR_BYTES} 字节），已安全终止。`,
+          },
+          true
+        );
+        return;
+      }
+      stderrChunks.push(buf);
+    });
+
+    executionTimer = setTimeout(() => {
+      forceTerminateEntry("SIGTERM");
+      escalateTimer = setTimeout(() => {
+        forceTerminateEntry("SIGKILL");
+      }, 120);
+      safeResolve(
+        {
+          success: false,
+          stdout: [],
+          returnValue: "",
+          durationMs: Date.now() - start,
+          error: `脚本执行超时（超过 ${EXECUTION_TIMEOUT_MS}ms）。`,
+        },
+        true
+      );
+    }, EXECUTION_TIMEOUT_MS);
+
+    child.on("close", (codeSign) => {
+      childClosed = true;
+      removeTempDirSyncSafe(tempDir);
+
+      const durationMs = Date.now() - start;
+      const stdoutData = Buffer.concat(stdoutChunks).toString("utf-8");
+      const stderrData = Buffer.concat(stderrChunks).toString("utf-8");
+
+      if (codeSign !== 0 && !stdoutData) {
+        safeResolve(
+          {
+            success: false,
+            stdout: [],
+            returnValue: "",
+            durationMs,
+            error: stderrData.trim().slice(0, 1000) || `沙箱进程异常退出（退出码：${codeSign}）。`,
+          },
+          runtime === "docker"
+        );
+        return;
+      }
+
+      if (codeSign === 0 && !stdoutData.trim()) {
+        safeResolve({
+          success: false,
+          stdout: [],
+          returnValue: "",
+          durationMs,
+          error:
+            stderrData.trim().slice(0, 1000) ||
+            "沙箱脚本未返回结果（可能存在永不完成的异步 Promise），已安全退出。",
+        });
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(stdoutData.trim());
+        const returnValue = String(parsed.returnValue ?? "").slice(0, MAX_OUTPUT_CHARS);
+        safeResolve({
+          success: Boolean(parsed.success),
+          stdout: Array.isArray(parsed.stdout) ? parsed.stdout.map(String) : [],
+          returnValue,
+          durationMs,
+          error: parsed.error ? String(parsed.error) : undefined,
+        });
+      } catch {
+        safeResolve(
+          {
+            success: false,
+            stdout: [],
+            returnValue: "",
+            durationMs,
+            error: stderrData.trim().slice(0, 1000) || "沙箱返回了无法解析的响应数据。",
+          },
+          runtime === "docker"
+        );
+      }
+    });
+
+    child.on("error", (err) => {
+      childClosed = true;
+      safeResolve(
+        {
+          success: false,
+          stdout: [],
+          returnValue: "",
+          durationMs: Date.now() - start,
+          error: err.message,
+        },
+        runtime === "docker"
+      );
+    });
+  });
+}
+
+export async function executeInSandbox(
+  code: string,
+  signal?: AbortSignal
+): Promise<SandboxExecutionResult> {
+  const start = Date.now();
+
+  if (shuttingDown) {
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: 0,
+      error: "服务正在关闭，已停止接收新的沙箱执行任务。",
+    };
+  }
+
+  if (signal?.aborted) {
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: 0,
+      error: "任务已被取消，未启动沙箱进程。",
+    };
+  }
+
+  if (typeof code !== "string" || code.trim().length === 0) {
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: 0,
+      error: "代码内容不能为空。",
+    };
+  }
+  if (code.length > MAX_CODE_LENGTH) {
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: 0,
+      error: `代码长度超出限制（最多 ${MAX_CODE_LENGTH} 字符）。`,
+    };
+  }
+
+  if (activeSandboxes.size >= MAX_CONCURRENT_SANDBOX) {
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: 0,
+      error: `当前沙箱并发执行任务过多（已达上限 ${MAX_CONCURRENT_SANDBOX}），请稍后重试。`,
+    };
+  }
+
+  const forbiddenPattern = validateSandboxCode(code);
+  if (forbiddenPattern) {
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: 0,
+      error: `沙箱安全拦截：禁止在沙箱代码中使用 ${forbiddenPattern}。`,
+    };
+  }
+
+  let runtime: SandboxRuntime;
+  try {
+    runtime = resolveSandboxRuntime();
+  } catch (err) {
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: Date.now() - start,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (runtime === "docker") {
+    let cfg: DockerSandboxConfig;
+    try {
+      cfg = getDockerSandboxConfig();
+      await fs.promises.stat(cfg.seccompProfilePath);
+    } catch (err) {
+      return {
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error:
+          err instanceof Error && err.message.startsWith("SANDBOX_")
+            ? err.message
+            : `SANDBOX_DOCKER_UNAVAILABLE: seccomp 配置不可用（fail-closed）：${
+                err instanceof Error ? err.message : String(err)
+              }`,
+      };
+    }
+
+    if (shuttingDown || signal?.aborted) {
+      return {
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error: shuttingDown
+          ? "服务正在关闭，未启动容器沙箱。"
+          : "任务在准备阶段已被取消，未启动容器沙箱。",
+      };
+    }
+
+    const probe = probeDockerSandbox(cfg);
+    if (!probe.ok || !probe.config) {
+      return {
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error:
+          probe.error ||
+          "SANDBOX_DOCKER_UNAVAILABLE: Docker 容器隔离不可用，已按安全策略拒绝执行（fail-closed）。",
+      };
+    }
+
+    if (shuttingDown || signal?.aborted) {
+      return {
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error: shuttingDown
+          ? "服务正在关闭，未启动容器沙箱。"
+          : "任务在启动前已被取消，未启动容器沙箱。",
+      };
+    }
+
+    const containerName = `uai-sbx-${crypto.randomBytes(10).toString("hex")}`;
+    let dockerArgs: string[];
+    try {
+      dockerArgs = buildDockerRunArgs({
+        containerName,
+        image: probe.config.image,
+        seccompProfilePath: probe.config.seccompProfilePath,
+        cpus: probe.config.cpus,
+        memory: probe.config.memory,
+        pidsLimit: probe.config.pidsLimit,
+      });
+    } catch (err) {
+      return {
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const stdinPayload = JSON.stringify({
+      code,
+      timeoutMs: EXECUTION_TIMEOUT_MS,
+    });
+
+    return await runMonitoredSandboxChild({
+      runtime: "docker",
+      execFile: probe.config.dockerBin,
+      execArgs: dockerArgs,
+      execEnv: buildDockerClientEnv(),
+      stdinPayload,
+      tempDir: "",
+      containerName,
+      dockerBin: probe.config.dockerBin,
+      start,
+      signal,
+    });
+  }
+
+  // Layer 1 local dev runtime: Node.js --permission + --disallow-code-generation-from-strings + node:vm
+  let tempDir = "";
+  try {
+    tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "uai-sandbox-"));
+    if (shuttingDown || signal?.aborted) {
+      removeTempDirSyncSafe(tempDir);
+      return {
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error: shuttingDown
+          ? "服务正在关闭，未启动沙箱进程。"
+          : "任务在准备阶段已被取消，未启动沙箱进程。",
+      };
+    }
+
+    await fs.promises.chmod(tempDir, 0o700);
+    if (shuttingDown || signal?.aborted) {
+      removeTempDirSyncSafe(tempDir);
+      return {
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error: shuttingDown
+          ? "服务正在关闭，未启动沙箱进程。"
+          : "任务在准备阶段已被取消，未启动沙箱进程。",
+      };
+    }
+  } catch (err) {
+    removeTempDirSyncSafe(tempDir);
+    return {
+      success: false,
+      stdout: [],
+      returnValue: "",
+      durationMs: Date.now() - start,
+      error: `创建沙箱临时目录失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const scriptPath = path.join(tempDir, "exec.js");
+  const runnerContent = buildNodePermissionRunnerScript(code);
 
   try {
     await fs.promises.writeFile(scriptPath, runnerContent, { encoding: "utf-8", mode: 0o600 });
@@ -702,255 +1537,28 @@ if (__userScript) {
       };
     }
 
-    return await new Promise<SandboxExecutionResult>((resolve) => {
-      let resolved = false;
-      let cleaned = false;
-      let childClosed = false;
-      let escalateTimer: NodeJS.Timeout | undefined;
-      let executionTimer: NodeJS.Timeout | undefined;
-
-      const sandboxId = crypto.randomUUID();
-      const internalController = new AbortController();
-
-      // Spawn child with OS-level Node permission isolation (read-only single script file,
-      // zero FS write, zero child_process, zero worker_threads, zero native addons),
-      // --disallow-code-generation-from-strings, V8 memory cap (--max-old-space-size=128),
-      // empty env, and detached process group (POSIX). Fails closed if permission mode unavailable.
-      let nodeArgs: string[];
-      try {
-        nodeArgs = buildSandboxNodeArgs(scriptPath);
-      } catch (isoErr) {
-        removeTempDirSyncSafe(tempDir);
-        resolve({
-          success: false,
-          stdout: [],
-          returnValue: "",
-          durationMs: Date.now() - start,
-          error: isoErr instanceof Error ? isoErr.message : String(isoErr),
-        });
-        return;
-      }
-      const child = spawn(process.execPath, nodeArgs, {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: Object.create(null),
-        detached: process.platform !== "win32",
-      });
-
-      const pid = child.pid ?? 0;
-      const pgid = process.platform !== "win32" && pid > 0 ? pid : null;
-
-      if (!pid) {
-        removeTempDirSyncSafe(tempDir);
-        resolve({
-          success: false,
-          stdout: [],
-          returnValue: "",
-          durationMs: Date.now() - start,
-          error: "沙箱子进程启动失败（未分配有效 PID）。",
-        });
-        return;
-      }
-
-      const entry: ActiveSandboxEntry = {
-        sandboxId,
-        child,
-        pid,
-        pgid,
-        tempDir,
-        controller: internalController,
-        startedAt: start,
-        terminated: false,
+    let nodeArgs: string[];
+    try {
+      nodeArgs = buildSandboxNodeArgs(scriptPath);
+    } catch (isoErr) {
+      removeTempDirSyncSafe(tempDir);
+      return {
+        success: false,
+        stdout: [],
+        returnValue: "",
+        durationMs: Date.now() - start,
+        error: isoErr instanceof Error ? isoErr.message : String(isoErr),
       };
-      activeSandboxes.set(sandboxId, entry);
+    }
 
-      const forceTerminateEntry = (sig: "SIGTERM" | "SIGKILL") => {
-        if (childClosed && !isProcessOrGroupAlive(entry.pid, entry.pgid)) return;
-        entry.terminated = true;
-        terminateProcessGroup(entry.pid, entry.pgid, sig);
-      };
-
-      const onExternalAbort = () => {
-        internalController.abort();
-      };
-      if (signal) {
-        signal.addEventListener("abort", onExternalAbort, { once: true });
-      }
-
-      const onInternalAbort = () => {
-        forceTerminateEntry("SIGKILL");
-        safeResolve({
-          success: false,
-          stdout: [],
-          returnValue: "",
-          durationMs: Date.now() - start,
-          error: shuttingDown
-            ? "服务正在关闭，沙箱子进程已终止。"
-            : "沙箱子进程已被用户主动取消强杀。",
-        });
-      };
-      internalController.signal.addEventListener("abort", onInternalAbort, { once: true });
-
-      const cleanupResources = () => {
-        if (cleaned) return;
-        cleaned = true;
-
-        if (executionTimer) clearTimeout(executionTimer);
-        if (escalateTimer) clearTimeout(escalateTimer);
-
-        if (signal) {
-          signal.removeEventListener("abort", onExternalAbort);
-        }
-        internalController.signal.removeEventListener("abort", onInternalAbort);
-
-        activeSandboxes.delete(sandboxId);
-
-        if (!childClosed) {
-          forceTerminateEntry("SIGKILL");
-        }
-        removeTempDirSyncSafe(tempDir);
-      };
-
-      const safeResolve = (res: SandboxExecutionResult) => {
-        if (resolved) return;
-        resolved = true;
-        cleanupResources();
-        resolve(res);
-      };
-
-      // If shutdown or abort happened right around spawn, kill immediately
-      if (shuttingDown || signal?.aborted) {
-        forceTerminateEntry("SIGKILL");
-        safeResolve({
-          success: false,
-          stdout: [],
-          returnValue: "",
-          durationMs: Date.now() - start,
-          error: shuttingDown
-            ? "服务正在关闭，沙箱子进程已终止。"
-            : "沙箱子进程已被用户主动取消强杀。",
-        });
-        return;
-      }
-
-      const stdoutChunks: Buffer[] = [];
-      let stdoutBytes = 0;
-      const stderrChunks: Buffer[] = [];
-      let stderrBytes = 0;
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        stdoutBytes += buf.byteLength;
-        if (stdoutBytes > MAX_STDOUT_BYTES) {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          forceTerminateEntry("SIGKILL");
-          safeResolve({
-            success: false,
-            stdout: [],
-            returnValue: "",
-            durationMs: Date.now() - start,
-            error: `沙箱标准输出 (stdout) 超出最大缓冲区限制（${MAX_STDOUT_BYTES} 字节），已安全终止。`,
-          });
-          return;
-        }
-        stdoutChunks.push(buf);
-      });
-
-      child.stderr?.on("data", (chunk: Buffer) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        stderrBytes += buf.byteLength;
-        if (stderrBytes > MAX_STDERR_BYTES) {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          forceTerminateEntry("SIGKILL");
-          safeResolve({
-            success: false,
-            stdout: [],
-            returnValue: "",
-            durationMs: Date.now() - start,
-            error: `沙箱标准错误 (stderr) 超出最大缓冲区限制（${MAX_STDERR_BYTES} 字节），已安全终止。`,
-          });
-          return;
-        }
-        stderrChunks.push(buf);
-      });
-
-      executionTimer = setTimeout(() => {
-        forceTerminateEntry("SIGTERM");
-        escalateTimer = setTimeout(() => {
-          forceTerminateEntry("SIGKILL");
-        }, 120);
-        safeResolve({
-          success: false,
-          stdout: [],
-          returnValue: "",
-          durationMs: Date.now() - start,
-          error: `脚本执行超时（超过 ${EXECUTION_TIMEOUT_MS}ms）。`,
-        });
-      }, EXECUTION_TIMEOUT_MS);
-
-      child.on("close", (codeSign) => {
-        childClosed = true;
-        // Ensure temp dir cleanup after child exits even if kill happened slightly before close
-        removeTempDirSyncSafe(tempDir);
-
-        const durationMs = Date.now() - start;
-        const stdoutData = Buffer.concat(stdoutChunks).toString("utf-8");
-        const stderrData = Buffer.concat(stderrChunks).toString("utf-8");
-
-        if (codeSign !== 0 && !stdoutData) {
-          safeResolve({
-            success: false,
-            stdout: [],
-            returnValue: "",
-            durationMs,
-            error: stderrData.trim().slice(0, 1000) || `沙箱进程异常退出（退出码：${codeSign}）。`,
-          });
-          return;
-        }
-
-        if (codeSign === 0 && !stdoutData.trim()) {
-          safeResolve({
-            success: false,
-            stdout: [],
-            returnValue: "",
-            durationMs,
-            error: stderrData.trim().slice(0, 1000) || "沙箱脚本未返回结果（可能存在永不完成的异步 Promise），已安全退出。",
-          });
-          return;
-        }
-
-        try {
-          const parsed = JSON.parse(stdoutData.trim());
-          const returnValue = String(parsed.returnValue ?? "").slice(0, MAX_OUTPUT_CHARS);
-          safeResolve({
-            success: Boolean(parsed.success),
-            stdout: Array.isArray(parsed.stdout) ? parsed.stdout.map(String) : [],
-            returnValue,
-            durationMs,
-            error: parsed.error ? String(parsed.error) : undefined,
-          });
-        } catch {
-          safeResolve({
-            success: false,
-            stdout: [],
-            returnValue: "",
-            durationMs,
-            error: stderrData.trim().slice(0, 1000) || "沙箱返回了无法解析的响应数据。",
-          });
-        }
-      });
-
-      child.on("error", (err) => {
-        childClosed = true;
-        safeResolve({
-          success: false,
-          stdout: [],
-          returnValue: "",
-          durationMs: Date.now() - start,
-          error: err.message,
-        });
-      });
+    return await runMonitoredSandboxChild({
+      runtime: "node_permission",
+      execFile: process.execPath,
+      execArgs: nodeArgs,
+      execEnv: Object.create(null),
+      tempDir,
+      start,
+      signal,
     });
   } catch (err) {
     removeTempDirSyncSafe(tempDir);

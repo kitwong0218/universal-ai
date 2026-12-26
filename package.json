@@ -16,6 +16,7 @@
     "test:p0-b-write-auth:live": "tsx tests/phase1_5_p0_b_write_auth_test.ts --live",
     "test:round5-phase1": "tsx tests/phase1_5_round5_phase1_test.ts",
     "test:sandbox": "tsx tests/p0_1_sandbox_escape_test.ts",
+    "test:sandbox:docker": "tsx tests/docker_sandbox_isolation_test.ts",
     "test:dag-evidence": "tsx tests/phase1_5_dag_evidence_test.ts",
     "test:security": "tsx tests/phase9_security_audit_test.ts",
     "test:security:round2": "tsx tests/phase10_round2_remediation_test.ts",

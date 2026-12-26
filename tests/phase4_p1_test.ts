@@ -9,6 +9,7 @@ import {
   executeInSandbox,
   getActiveSandboxCount,
   isProcessOrGroupAlive,
+  resolveSandboxRuntime,
 } from "../server/tools/sandbox.ts";
 import {
   WorkflowSecurityError,
@@ -237,29 +238,41 @@ async function runP1Tests() {
   preCancel.abort();
   const preCancelRes = await executeInSandbox("return 123;", preCancel.signal);
 
-  // Mid-prep cancellation (aborted right inside fs.promises.writeFile window)
+  // Mid-prep cancellation (aborted right inside fs.promises.writeFile or fs.promises.stat prep window)
+  const activeRuntime = resolveSandboxRuntime();
   const origWriteFile = fs.promises.writeFile;
+  const origStat = fs.promises.stat;
   const midPrepCtrl = new AbortController();
   let spawnObservedDuringMidPrep = false;
-  (fs.promises as any).writeFile = async function (...args: any[]) {
-    const ret = await (origWriteFile as any).apply(fs.promises, args);
-    midPrepCtrl.abort();
-    if (activeSandboxes.size > 0) spawnObservedDuringMidPrep = true;
-    return ret;
-  };
+  if (activeRuntime === "docker") {
+    (fs.promises as any).stat = async function (...args: any[]) {
+      const ret = await (origStat as any).apply(fs.promises, args);
+      midPrepCtrl.abort();
+      if (activeSandboxes.size > 0) spawnObservedDuringMidPrep = true;
+      return ret;
+    };
+  } else {
+    (fs.promises as any).writeFile = async function (...args: any[]) {
+      const ret = await (origWriteFile as any).apply(fs.promises, args);
+      midPrepCtrl.abort();
+      if (activeSandboxes.size > 0) spawnObservedDuringMidPrep = true;
+      return ret;
+    };
+  }
   let midPrepRes: any;
   try {
     midPrepRes = await executeInSandbox("return 456;", midPrepCtrl.signal);
   } finally {
     fs.promises.writeFile = origWriteFile;
+    fs.promises.stat = origStat;
   }
   assert(
-    "准备阶段（预取消及 mkdtemp/writeFile 窗口期）取消不会启动子进程也不遗留临时目录",
+    "准备阶段（预取消及 mkdtemp/writeFile/stat 窗口期）取消不会启动子进程也不遗留临时目录",
     preCancelRes.success === false &&
       midPrepRes.success === false &&
       !spawnObservedDuringMidPrep &&
       getActiveSandboxCount() === 0,
-    `pre=${preCancelRes.error}, mid=${midPrepRes.error}, spawned=${spawnObservedDuringMidPrep}`
+    `runtime=${activeRuntime}, pre=${preCancelRes.error}, mid=${midPrepRes.error}, spawned=${spawnObservedDuringMidPrep}`
   );
 
   // 5. stdout exceeding MAX_STDOUT_BYTES terminates child safely

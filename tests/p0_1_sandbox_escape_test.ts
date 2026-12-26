@@ -5,10 +5,13 @@ import path from "node:path";
 import {
   MAX_STDERR_BYTES,
   MAX_STDOUT_BYTES,
+  buildDockerRunArgs,
   buildSandboxNodeArgs,
   executeInSandbox,
   getActiveSandboxCount,
   isSandboxPermissionAvailable,
+  probeDockerSandbox,
+  resolveSandboxRuntime,
 } from "../server/tools/sandbox.ts";
 
 let passed = 0;
@@ -159,17 +162,29 @@ async function main() {
   const fcProd = runFailClosedSubprocessTest({
     NODE_ENV: "production",
     ALLOW_UNPRIVILEGED_SANDBOX_DEV: "1",
+    SANDBOX_DOCKER_BIN: "/nonexistent/docker-cli-fc",
+  });
+  const fcProdDowngrade = runFailClosedSubprocessTest({
+    NODE_ENV: "production",
+    SANDBOX_RUNTIME: "node_permission",
+    ALLOW_UNPRIVILEGED_SANDBOX_DEV: "1",
   });
   check(
-    "1.7 Real executeInSandbox in NODE_ENV=production rejects ALLOW_UNPRIVILEGED_SANDBOX_DEV=1 downgrade (zero script spawn)",
+    "1.7 Real executeInSandbox in NODE_ENV=production enforces Docker fail-closed & rejects SANDBOX_RUNTIME=node_permission / ALLOW_UNPRIVILEGED_SANDBOX_DEV=1 (zero script spawn)",
     fcProd.exitCode === 0 &&
       fcProd.result?.res?.success === false &&
-      String(fcProd.result?.res?.error || "").includes("SANDBOX_ISOLATION_UNAVAILABLE") &&
+      (String(fcProd.result?.res?.error || "").includes("SANDBOX_DOCKER_UNAVAILABLE") ||
+        String(fcProd.result?.res?.error || "").includes("SANDBOX_ISOLATION_UNAVAILABLE")) &&
       fcProd.execCalls === 0 &&
-      fcProd.probeCalls >= 1 &&
       fcProd.result?.active === 0 &&
-      fcProd.tmpDirsAfter === 0,
-    `probes=${fcProd.probeCalls} execs=${fcProd.execCalls} err=${fcProd.result?.res?.error || ""}`
+      fcProd.tmpDirsAfter === 0 &&
+      fcProdDowngrade.exitCode === 0 &&
+      fcProdDowngrade.result?.res?.success === false &&
+      String(fcProdDowngrade.result?.res?.error || "").includes("SANDBOX_DOCKER_REQUIRED") &&
+      fcProdDowngrade.execCalls === 0 &&
+      fcProdDowngrade.result?.active === 0 &&
+      fcProdDowngrade.tmpDirsAfter === 0,
+    `fcProdErr=${fcProd.result?.res?.error || ""} downgradeErr=${fcProdDowngrade.result?.res?.error || ""}`
   );
 
   // 2. Host Realm escape PoCs (direct, obfuscated, Function.prototype.call/apply/bind, Reflect)
@@ -584,6 +599,155 @@ console.log(JSON.stringify(out));
     .readdirSync(os.tmpdir())
     .filter((f) => f.startsWith("uai-sandbox-") && !initialTmpDirs.includes(f));
   check("6.5 Zero leaked temporary directories after permission & edge-case tests", finalTmpDirs.length === 0, finalTmpDirs.join(","));
+
+  // 7. Phase 2 Docker runtime policy, arg hardening, fail-closed & immutable runner.cjs checks
+  console.log("\n--- 7. Phase 2 Docker Runtime Policy, Fail-Closed & Runner Stdin Checks ---");
+  let prodDowngradeRejected = false;
+  try {
+    resolveSandboxRuntime({ runtimeEnv: "node_permission", isProduction: true });
+  } catch (err: any) {
+    prodDowngradeRejected = String(err?.message || "").includes("SANDBOX_DOCKER_REQUIRED");
+  }
+  check(
+    "7.1 resolveSandboxRuntime rejects node_permission downgrade when isProduction=true",
+    prodDowngradeRejected
+  );
+  check(
+    "7.2 resolveSandboxRuntime defaults to docker in production and rejects invalid runtime strings",
+    resolveSandboxRuntime({ runtimeEnv: "", isProduction: true }) === "docker" &&
+      (() => {
+        try {
+          resolveSandboxRuntime({ runtimeEnv: "host-eval", isProduction: false });
+          return false;
+        } catch (err: any) {
+          return String(err?.message || "").includes("SANDBOX_RUNTIME_INVALID");
+        }
+      })()
+  );
+
+  const seccompPath = path.resolve("deploy/sandbox/seccomp-profile.json");
+  const dArgs = buildDockerRunArgs({
+    containerName: "uai-sbx-unittest01",
+    image: "universal-ai-sandbox:latest",
+    seccompProfilePath: seccompPath,
+    cpus: "0.5",
+    memory: "128m",
+    pidsLimit: 32,
+  });
+  check(
+    "7.3 buildDockerRunArgs emits read-only, network=none, cap-drop=ALL, no-new-privileges, seccomp, non-root, cpu/mem/pids caps",
+    dArgs.includes("--rm") &&
+      dArgs.includes("--init") &&
+      dArgs.includes("--read-only") &&
+      dArgs.includes("--network=none") &&
+      dArgs.includes("--cap-drop=ALL") &&
+      dArgs.includes("--security-opt=no-new-privileges") &&
+      dArgs.includes(`seccomp=${seccompPath}`) &&
+      dArgs.includes("--user=65532:65532") &&
+      dArgs.includes("--cpus=0.5") &&
+      dArgs.includes("--memory=128m") &&
+      dArgs.includes("--memory-swap=128m") &&
+      dArgs.includes("--pids-limit=32"),
+    dArgs.join(" ")
+  );
+
+  let badSeccompRejected = false;
+  try {
+    buildDockerRunArgs({
+      containerName: "uai-sbx-unittest02",
+      image: "universal-ai-sandbox:latest",
+      seccompProfilePath: "/tmp/bad,seccomp.json",
+      cpus: "0.5",
+      memory: "128m",
+      pidsLimit: 32,
+      validateSeccompExists: false,
+    });
+  } catch (err: any) {
+    badSeccompRejected = String(err?.message || "").includes("SANDBOX_SECCOMP_INVALID");
+  }
+  check("7.4 buildDockerRunArgs rejects comma/control chars in seccomp path (fail-closed)", badSeccompRejected);
+
+  const missingDockerProbe = probeDockerSandbox({
+    dockerBin: "/nonexistent/universal-ai-missing-docker-bin",
+    seccompProfilePath: seccompPath,
+  });
+  check(
+    "7.5 probeDockerSandbox fails closed with SANDBOX_DOCKER_UNAVAILABLE when Docker binary is missing",
+    missingDockerProbe.ok === false && String(missingDockerProbe.error || "").includes("SANDBOX_DOCKER_UNAVAILABLE"),
+    missingDockerProbe.error
+  );
+
+  // Real subprocess fail-closed test when SANDBOX_RUNTIME=docker and Docker binary fails
+  const dockerFailHarnessDir = fs.mkdtempSync(path.join(os.tmpdir(), "uai-docker-fc-"));
+  const dockerCallLog = path.join(dockerFailHarnessDir, "docker-calls.txt");
+  const fakeDocker = path.join(dockerFailHarnessDir, "fake-docker.sh");
+  fs.writeFileSync(
+    fakeDocker,
+    `#!/bin/sh
+echo "$*" >> "${dockerCallLog}"
+exit 1
+`,
+    { mode: 0o755 }
+  );
+  try {
+    const dockerFailCode = `
+import { executeInSandbox, getActiveSandboxCount } from ${JSON.stringify(path.resolve("server/tools/sandbox.ts"))};
+const res = await executeInSandbox("return 1 + 1;");
+console.log(JSON.stringify({ res, active: getActiveSandboxCount() }));
+`;
+    const proc = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", dockerFailCode], {
+      env: {
+        ...process.env,
+        NODE_ENV: "production",
+        SANDBOX_RUNTIME: "docker",
+        SANDBOX_DOCKER_BIN: fakeDocker,
+        SANDBOX_SECCOMP_PROFILE: seccompPath,
+      },
+      encoding: "utf-8",
+      timeout: 10000,
+    });
+    const parsed = JSON.parse((proc.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}"));
+    const loggedCalls = fs.existsSync(dockerCallLog)
+      ? fs.readFileSync(dockerCallLog, "utf-8").trim().split("\n").filter(Boolean)
+      : [];
+    const runCalls = loggedCalls.filter((l) => l.startsWith("run "));
+    check(
+      "7.6 Real executeInSandbox under SANDBOX_RUNTIME=docker fails closed with zero 'docker run' & zero host fallback",
+      proc.status === 0 &&
+        parsed?.res?.success === false &&
+        String(parsed?.res?.error || "").includes("SANDBOX_DOCKER_UNAVAILABLE") &&
+        runCalls.length === 0 &&
+        parsed?.active === 0,
+      `calls=${loggedCalls.length} err=${parsed?.res?.error || ""}`
+    );
+  } finally {
+    fs.rmSync(dockerFailHarnessDir, { recursive: true, force: true });
+  }
+
+  // Verify deploy/sandbox/runner.cjs executes cleanly under Node --permission with stdin payload
+  const runnerPath = path.resolve("deploy/sandbox/runner.cjs");
+  const runnerArgs = buildSandboxNodeArgs(runnerPath);
+  const runnerProc = spawnSync(process.execPath, runnerArgs, {
+    input: JSON.stringify({ code: "console.log('stdin-ok'); return 6 * 7;", timeoutMs: 3000 }),
+    env: Object.create(null),
+    encoding: "utf-8",
+    timeout: 5000,
+  });
+  let runnerJson: any = null;
+  try {
+    runnerJson = JSON.parse((runnerProc.stdout || "").trim());
+  } catch {
+    runnerJson = null;
+  }
+  check(
+    "7.7 deploy/sandbox/runner.cjs runs cleanly over stdin under Node --permission + zero env",
+    runnerProc.status === 0 &&
+      runnerJson?.success === true &&
+      runnerJson?.returnValue === "42" &&
+      Array.isArray(runnerJson?.stdout) &&
+      runnerJson.stdout[0] === "stdin-ok",
+    runnerProc.stdout || runnerProc.stderr
+  );
 
   console.log(`\n=== P0-1 Sandbox Regression Summary: ${passed} passed, ${failed} failed ===`);
   if (failed > 0) process.exit(1);

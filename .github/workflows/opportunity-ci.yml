@@ -60,11 +60,16 @@ jobs:
       - name: Production build
         run: npm run build
 
+      - name: Build sandbox Docker image (Phase 2 container isolation)
+        run: docker build -t universal-ai-sandbox:latest deploy/sandbox
+
       - name: Run live HTTP security integration tests (deterministic mock Gemini adapter)
         env:
           PORT: "3000"
           HOST: "127.0.0.1"
           NODE_ENV: "production"
+          SANDBOX_RUNTIME: "docker"
+          SANDBOX_DOCKER_IMAGE: "universal-ai-sandbox:latest"
           UNIVERSAL_AI_MOCK_GEMINI: "1"
         run: |
           export SESSION_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
@@ -88,3 +93,40 @@ jobs:
           UNIVERSAL_AI_MOCK_GEMINI: "0"
         if: github.event_name != 'pull_request' && env.GEMINI_API_KEY != ''
         run: npm run test:gemini:live
+
+  sandbox-docker:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Verify host Docker daemon & cgroups v2 runtime
+        run: |
+          docker version
+          docker info --format 'ServerVersion={{.ServerVersion}} CgroupDriver={{.CgroupDriver}} CgroupVersion={{.CgroupVersion}} SecurityOptions={{.SecurityOptions}}'
+          test -f /sys/fs/cgroup/cgroup.controllers
+
+      - name: Build sandbox Docker image
+        run: docker build -t universal-ai-sandbox:latest deploy/sandbox
+
+      - name: Run real Docker / cgroups v2 / seccomp attack & isolation tests
+        env:
+          NODE_ENV: "production"
+          SANDBOX_RUNTIME: "docker"
+          SANDBOX_DOCKER_IMAGE: "universal-ai-sandbox:latest"
+        run: npm run test:sandbox:docker

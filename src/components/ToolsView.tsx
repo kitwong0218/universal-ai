@@ -166,7 +166,7 @@ export function ToolsView({ externalTools, onSaveExternalTools }: ToolsViewProps
             <div>
               <div className="text-[14px] font-semibold text-slate-900 dark:text-zinc-100">隔离 JavaScript 沙箱</div>
               <p className="mt-1 text-[13px] leading-relaxed text-slate-600 dark:text-zinc-400">
-                服务端 Node vm 上下文运行，禁用文件系统、网络与进程 API，3 秒超时保护，适用于计算与数据处理验证。
+                服务端双层沙箱运行：生产环境默认采用 Docker 只读无网容器（seccomp + cgroups v2）叠加 Node --permission 与 VM 上下文，本地开发环境保留 Node --permission + VM 隔离与 3 秒超时保护。
               </p>
             </div>
             <div>
