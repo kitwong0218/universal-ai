@@ -33,7 +33,7 @@ import { resolveExternalToolPolicy, type ExternalToolConfig } from "./server/too
 import {
   consumeWriteAuthorization,
   decideWriteAuthorization,
-  issueWriteAuthorization,
+  issueWriteAuthorizationResult,
 } from "./server/tools/writeAuthorization.ts";
 import { validateIdempotencyScopeField } from "./server/tools/executionLedger.ts";
 import { createBoundedRateLimiter } from "./server/rateLimiter.ts";
@@ -849,7 +849,7 @@ async function startServer() {
         // Never trust client boolean `explicitWriteConfirmed=true` alone!
         // Require a server-issued, owner-approved, one-time grant bound to session/workflow/task/url/method/bodyHash/idempotencyKey.
         if (!authorizationId) {
-          const pendingGrant = issueWriteAuthorization({
+          const pendingRes = issueWriteAuthorizationResult({
             sessionId: ownerId,
             workflowId,
             taskId,
@@ -858,6 +858,17 @@ async function startServer() {
             url,
             body,
           });
+          if (!pendingRes.ok || !pendingRes.record) {
+            res.status(pendingRes.statusCode).json({
+              ok: false,
+              status: pendingRes.statusCode,
+              requiresUserConfirmation: pendingRes.statusCode !== 400,
+              error: pendingRes.error,
+              code: pendingRes.code,
+            });
+            return;
+          }
+          const pendingGrant = pendingRes.record;
           res.status(403).json({
             ok: false,
             status: 403,

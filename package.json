@@ -12,6 +12,8 @@
     "lint": "tsc --noEmit",
     "test:opportunity": "tsx tests/opportunityEngine_test.ts",
     "test:p0-2-ledger": "tsx tests/phase1_5_p0_2_ledger_test.ts",
+    "test:p0-b-write-auth": "tsx tests/phase1_5_p0_b_write_auth_test.ts",
+    "test:p0-b-write-auth:live": "tsx tests/phase1_5_p0_b_write_auth_test.ts --live",
     "test:round5-phase1": "tsx tests/phase1_5_round5_phase1_test.ts",
     "test:sandbox": "tsx tests/p0_1_sandbox_escape_test.ts",
     "test:dag-evidence": "tsx tests/phase1_5_dag_evidence_test.ts",
@@ -19,8 +21,8 @@
     "test:security:round2": "tsx tests/phase10_round2_remediation_test.ts",
     "test:security:round3": "tsx tests/phase11_round3_audit_test.ts",
     "test:security:round4": "tsx tests/phase12_final_remediation_test.ts",
-    "test:integration": "tsx tests/phase4_security_test.ts && tsx tests/phase4_p1_test.ts && tsx tests/phase4_p1_reliability_test.ts && npm run test:security:round2 && npm run test:security:round3 && npm run test:security:round4 && npm run test:round5-phase1",
-    "test:all": "npm run test:opportunity && npm run test:p0-2-ledger && npm run test:sandbox && npm run test:dag-evidence && npm run test:security && tsx tests/phase5_fallback_test.ts && tsx tests/phase6_steward_test.ts && tsx tests/phase7_hardening_test.ts && tsx tests/phase8_lingxi_test.ts",
+    "test:integration": "tsx tests/phase4_security_test.ts && tsx tests/phase4_p1_test.ts && tsx tests/phase4_p1_reliability_test.ts && npm run test:security:round2 && npm run test:security:round3 && npm run test:security:round4 && npm run test:round5-phase1 && npm run test:p0-b-write-auth:live",
+    "test:all": "npm run test:opportunity && npm run test:p0-2-ledger && npm run test:p0-b-write-auth && npm run test:sandbox && npm run test:dag-evidence && npm run test:security && tsx tests/phase5_fallback_test.ts && tsx tests/phase6_steward_test.ts && tsx tests/phase7_hardening_test.ts && tsx tests/phase8_lingxi_test.ts",
     "test:gemini:live": "tsx tests/gemini_live_connectivity_test.ts"
   },
   "dependencies": {
