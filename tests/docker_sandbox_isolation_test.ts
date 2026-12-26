@@ -450,7 +450,7 @@ async function main() {
 
   const timeoutRes = await executeInSandbox("while (true) {}");
   const stdoutFlood = await executeInSandbox(`return "A".repeat(${MAX_STDOUT_BYTES + 4096});`);
-  const stderrFlood = await executeInSandbox(`const bad = "${"Z".repeat(MAX_STDERR_BYTES + 3000)}";`);
+  const stderrFlood = await executeInSandbox(`const bad = "${"Z".repeat(MAX_STDERR_BYTES + 3000)}`);
   const batchRes = await Promise.all([
     executeInSandbox("return 10 + 1;"),
     executeInSandbox("return 20 + 2;"),
@@ -460,12 +460,16 @@ async function main() {
   check(
     "4.2 Timeout, stdout/stderr overflow & 4-container concurrent batch behave cleanly",
     timeoutRes.success === false &&
+      Boolean(timeoutRes.error?.includes("超时")) &&
       stdoutFlood.success === false &&
+      Boolean(stdoutFlood.error?.includes("stdout")) &&
       stderrFlood.success === false &&
+      Boolean(stderrFlood.error?.includes("stderr")) &&
+      Boolean(stderrFlood.error?.includes(String(MAX_STDERR_BYTES))) &&
       batchRes.every((r) => r.success) &&
       batchRes.map((r) => r.returnValue).join(",") === "11,22,33,44" &&
       getActiveSandboxCount() === 0,
-    `timeout=${timeoutRes.success} stdout=${stdoutFlood.success} stderr=${stderrFlood.success} batch=${batchRes
+    `timeout=${timeoutRes.success} (${timeoutRes.error || ""}) stdout=${stdoutFlood.success} (${stdoutFlood.error || ""}) stderr=${stderrFlood.success} (${stderrFlood.error || ""}) batch=${batchRes
       .map((r) => r.returnValue)
       .join(",")}`
   );
